@@ -108,7 +108,7 @@ function testOutputFinalization(PathService $paths, Config $config, string $root
 function testTemplatesAndBatches(Config $config, PathService $paths, string $root): void
 {
     $engine = new TemplateEngine($config);
-    $repository = new Repository((new Database($config))->connection(), $engine);
+    $repository = new Repository((new Database($config))->connection(), $engine, $paths);
     $schema = $engine->buildDefaultSchema();
     $schema['profiles'][0]['id'] = $schema['default_profile_id'] = 'published-a';
     $template = $repository->createTemplate(['name' => 'Review test', 'schema' => $schema, 'publish' => true]);
@@ -420,6 +420,61 @@ function testCrashAfterPublication(Config $config, string $root): void
     }
 }
 
+function testDeleteConflictedOutputs(Config $config, PathService $paths, string $root): void
+{
+    $repository = new Repository((new Database($config))->connection(), new TemplateEngine($config), $paths);
+    $payload = [
+        'source_path' => "{$root}/deletion-source.mkv",
+        'output_folder' => $root,
+        'output_file' => 'deletion-target.mkv',
+        'status' => 'running',
+    ];
+    $target = "{$root}/deletion-target.mkv";
+    file_put_contents($target, 'foreign output');
+
+    foreach ([false, true] as $isBatch) {
+        $batch = $isBatch ? $repository->createBatch('Deletion test', $root, false, $root, null, null, [$payload]) : null;
+        $job = $isBatch ? $batch['jobs'][0] : $repository->createJob($payload);
+        $id = $job['id'];
+        $temporary = "{$root}/.quma.{$id}.123456789abc.mkv";
+        $lockPath = $temporary . '.lock';
+        file_put_contents($temporary, 'completed encode');
+        check(link($temporary, $temporary . '.publish'), 'Could not create staging link');
+        $lock = fopen($lockPath, 'x+b');
+        check(flock($lock, LOCK_EX), 'Could not lock deletion fixture');
+        $repository->updateJob($id, ['temporary_output_path' => $temporary]);
+        $repository->recoverInterruptedJobs(
+            $paths->discardTemporaryVideoOutput(...),
+            null,
+            static fn (array $candidate): ?array => $candidate['id'] === $id ? ['publication_conflict' => $target] : null
+        );
+        check($repository->getJob($id)['status'] === 'failed', 'Fixture did not enter publication conflict');
+
+        $delete = $isBatch
+            ? fn () => $repository->deleteBatch($batch['id'])
+            : fn () => $repository->deleteJob($id);
+        try {
+            expectFailure($delete, 'Cannot safely remove temporary output');
+            check($repository->getJob($id)['temporary_output_path'] === $temporary, 'Deletion lost the locked attempt');
+            check(file_get_contents($temporary) === 'completed encode', 'Deletion touched the locked encode');
+            check(is_file($temporary . '.publish'), 'Deletion touched the locked staging link');
+            if ($isBatch) {
+                check($repository->getBatch($batch['id']) !== null, 'Batch disappeared after failed cleanup');
+            }
+        } finally {
+            fclose($lock);
+        }
+
+        $delete();
+        check($repository->getJob($id) === null, 'Job remained after cleanup');
+        check(glob("{$temporary}*") === [], 'Deletion left temporary output or sidecars');
+        check(file_get_contents($target) === 'foreign output', 'Deletion touched the published target');
+        if ($isBatch) {
+            check($repository->getBatch($batch['id']) === null, 'Batch remained after cleanup');
+        }
+    }
+}
+
 function testPausedOrphanRecovery(Config $config, string $root): void
 {
     $settings = $config->all();
@@ -567,6 +622,7 @@ try {
     testTemplatesAndBatches($config, $paths, $root);
     testProgress();
     testCrashAfterPublication(clone $config, $root);
+    testDeleteConflictedOutputs($config, $paths, $root);
     testPausedOrphanRecovery(clone $config, $root);
     testTemporaryOutputRecovery($config, $paths, $root);
     echo "PullRequestReviewTest passed\n";

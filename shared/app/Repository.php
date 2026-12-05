@@ -10,11 +10,13 @@ final class Repository
 {
     private PDO $pdo;
     private TemplateEngine $templateEngine;
+    private PathService $paths;
 
-    public function __construct(PDO $pdo, TemplateEngine $templateEngine)
+    public function __construct(PDO $pdo, TemplateEngine $templateEngine, PathService $paths)
     {
         $this->pdo = $pdo;
         $this->templateEngine = $templateEngine;
+        $this->paths = $paths;
         $this->ensureDefaultTemplate();
     }
 
@@ -624,17 +626,24 @@ final class Repository
 
     public function deleteJob(string $jobId): void
     {
-        $job = $this->getJob($jobId);
+        $this->pdo->exec('BEGIN IMMEDIATE');
+        try {
+            $job = $this->getJob($jobId);
+            if ($job !== null) {
+                $this->assertJobCanBeDeleted($job);
+                $this->discardJobOutputForDeletion($job);
+                $statement = $this->pdo->prepare('DELETE FROM jobs WHERE id = :id');
+                $statement->execute(['id' => $jobId]);
+            }
+            $this->pdo->exec('COMMIT');
+        } catch (\Throwable $error) {
+            $this->pdo->exec('ROLLBACK');
+            throw $error;
+        }
+
         if ($job === null) {
             return;
         }
-
-        if (in_array($job['status'], ['running', 'cancel_requested'], true)) {
-            throw new \RuntimeException('Active jobs must be cancelled before deletion');
-        }
-
-        $statement = $this->pdo->prepare('DELETE FROM jobs WHERE id = :id');
-        $statement->execute(['id' => $jobId]);
         $this->appendRuntimeEvent('job.deleted', 'job', $jobId, [
             'id' => $jobId,
         ]);
@@ -835,32 +844,29 @@ final class Repository
 
     public function deleteBatch(int $batchId): void
     {
-        $batch = $this->getBatch($batchId);
+        $this->pdo->exec('BEGIN IMMEDIATE');
+        try {
+            $batch = $this->getBatch($batchId);
+            if ($batch !== null) {
+                foreach ($batch['jobs'] as $job) {
+                    $this->assertJobCanBeDeleted($job);
+                }
+                foreach ($batch['jobs'] as $job) {
+                    $this->discardJobOutputForDeletion($job);
+                }
+                $jobDelete = $this->pdo->prepare('DELETE FROM jobs WHERE batch_id = :id');
+                $jobDelete->execute(['id' => $batchId]);
+                $batchDelete = $this->pdo->prepare('DELETE FROM batches WHERE id = :id');
+                $batchDelete->execute(['id' => $batchId]);
+            }
+            $this->pdo->exec('COMMIT');
+        } catch (\Throwable $throwable) {
+            $this->pdo->exec('ROLLBACK');
+            throw $throwable;
+        }
+
         if ($batch === null) {
             return;
-        }
-
-        foreach ($batch['jobs'] as $job) {
-            if (in_array($job['status'], ['running', 'cancel_requested'], true)) {
-                throw new \RuntimeException('Active batches must be cancelled before deletion');
-            }
-        }
-
-        $this->pdo->beginTransaction();
-        try {
-            $jobDelete = $this->pdo->prepare('DELETE FROM jobs WHERE id = :id');
-            foreach ($batch['jobs'] as $job) {
-                $jobDelete->execute(['id' => $job['id']]);
-            }
-
-            $batchDelete = $this->pdo->prepare('DELETE FROM batches WHERE id = :id');
-            $batchDelete->execute(['id' => $batchId]);
-            $this->pdo->commit();
-        } catch (\Throwable $throwable) {
-            if ($this->pdo->inTransaction()) {
-                $this->pdo->rollBack();
-            }
-            throw $throwable;
         }
 
         foreach ($batch['jobs'] as $job) {
@@ -872,6 +878,22 @@ final class Repository
         $this->appendRuntimeEvent('batch.deleted', 'batch', (string) $batchId, [
             'id' => $batchId,
         ]);
+    }
+
+    private function assertJobCanBeDeleted(array $job): void
+    {
+        if ($job['worker_pid'] !== null || $job['owner_pid'] !== null
+            || in_array($job['status'], ['running', 'cancel_requested'], true)
+        ) {
+            throw new \RuntimeException('Active jobs must be cancelled before deletion: ' . $job['id']);
+        }
+    }
+
+    private function discardJobOutputForDeletion(array $job): void
+    {
+        if (!$this->paths->discardTemporaryVideoOutput($job)) {
+            throw new \RuntimeException('Cannot safely remove temporary output; deletion cancelled: ' . $job['temporary_output_path']);
+        }
     }
 
     public function listTemplates(): array
@@ -1223,6 +1245,7 @@ final class Repository
             'progress' => json_decode((string) ($row['progress_json'] ?? 'null'), true),
             'result' => json_decode((string) ($row['result_json'] ?? 'null'), true),
             'temporary_output_path' => $row['temporary_output_path'] ?? null,
+            'owner_pid' => isset($row['owner_pid']) ? (int) $row['owner_pid'] : null,
             'worker_process_token' => $row['worker_process_token'] ?? null,
             'error_text' => $row['error_text'],
             'worker_pid' => isset($row['worker_pid']) ? (int) $row['worker_pid'] : null,

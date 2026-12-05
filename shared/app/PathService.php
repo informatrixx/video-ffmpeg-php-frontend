@@ -285,8 +285,9 @@ final class PathService
             return false;
         }
         $lockPath = $path . '.lock';
+        $stagingPath = $path . '.publish';
         if (!file_exists($lockPath) && !is_link($lockPath)) {
-            return !file_exists($path);
+            return !file_exists($path) && !file_exists($stagingPath) && !is_link($stagingPath);
         }
         if (is_link($lockPath) || !is_file($lockPath)) {
             return false;
@@ -307,7 +308,6 @@ final class PathService
             ) {
                 return false;
             }
-            $stagingPath = $path . '.publish';
             $stagingIdentity = $this->outputFileIdentity($stagingPath);
             if (is_link($stagingPath) || (file_exists($stagingPath)
                 && ($stagingIdentity === null || $stagingIdentity !== $this->outputFileIdentity($path)
