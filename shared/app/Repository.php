@@ -777,7 +777,12 @@ final class Repository
              ORDER BY templates.name'
         );
 
-        return $statement->fetchAll();
+        return array_map(fn (array $template): array => $this->hydrateTemplateSummary($template), $statement->fetchAll());
+    }
+
+    public function listSelectableTemplates(): array
+    {
+        return array_values(array_filter($this->listTemplates(), static fn (array $template): bool => !empty($template['selectable'])));
     }
 
     public function getTemplate(int $templateId): ?array
@@ -801,28 +806,27 @@ final class Repository
         }
 
         $template['versions'] = $versions;
+        $template['legacy'] = $this->isLegacyTemplate($template);
+        $template['selectable'] = !$template['legacy'] && !empty($template['published_version_id']);
         return $template;
     }
 
     public function getPublishedTemplate(?int $templateId = null): array
     {
         if ($templateId === null) {
-            $statement = $this->pdo->query(
-                'SELECT templates.id
-                 FROM templates
-                 ORDER BY CASE WHEN published_version_id IS NOT NULL THEN 0 ELSE 1 END, id
-                 LIMIT 1'
-            );
-            $row = $statement->fetch();
-            if ($row === false) {
+            $templates = $this->listSelectableTemplates();
+            if ($templates === []) {
                 throw new \RuntimeException('No templates configured');
             }
-            $templateId = (int) $row['id'];
+            $templateId = (int) $templates[0]['id'];
         }
 
         $template = $this->getTemplate($templateId);
         if ($template === null) {
             throw new \RuntimeException('Template not found');
+        }
+        if (!empty($template['legacy'])) {
+            throw new \RuntimeException('Legacy templates are read-only and cannot be used for new jobs');
         }
 
         $publishedVersionId = $template['published_version_id'] ?? null;
@@ -888,6 +892,9 @@ final class Repository
         if ($template === null) {
             throw new \RuntimeException('Template not found');
         }
+        if (!empty($template['legacy'])) {
+            throw new \RuntimeException('Legacy templates are read-only');
+        }
 
         $newVersion = (int) max(array_map(static fn (array $row): int => (int) $row['version'], $template['versions'] ?: [['version' => 0]])) + 1;
         $schema = $payload['schema'] ?? ($template['versions'][0]['schema'] ?? $this->templateEngine->buildDefaultSchema());
@@ -921,6 +928,10 @@ final class Repository
 
     public function publishTemplate(int $templateId, int $versionId): array
     {
+        $template = $this->getTemplate($templateId);
+        if ($template === null || !empty($template['legacy'])) {
+            throw new \RuntimeException('Legacy templates cannot be published');
+        }
         $now = gmdate('c');
         $statement = $this->pdo->prepare(
             'UPDATE template_versions SET status = :status, published_at = :published_at WHERE id = :id AND template_id = :template_id'
@@ -1180,23 +1191,53 @@ final class Repository
 
     private function ensureDefaultTemplate(): void
     {
-        $statement = $this->pdo->query('SELECT COUNT(*) AS template_count FROM templates');
-        $row = $statement->fetch();
-        if ((int) ($row['template_count'] ?? 0) > 0) {
-            return;
+        foreach ($this->listTemplates() as $template) {
+            if (!empty($template['selectable'])) {
+                return;
+            }
         }
 
         $template = $this->createTemplate([
-            'slug' => 'legacy-default',
-            'name' => 'Legacy Default',
-            'description' => 'Bootstrapped from the legacy decision template.',
+            'slug' => 'basis-neu',
+            'name' => 'Basis (neu)',
+            'description' => 'Neue visuelle Basisvorlage.',
             'schema' => $this->templateEngine->buildDefaultSchema(),
             'publish' => true,
         ]);
 
         if (empty($template)) {
-            throw new \RuntimeException('Unable to seed default template');
+            throw new \RuntimeException('Unable to seed visual default template');
         }
+    }
+
+    private function hydrateTemplateSummary(array $template): array
+    {
+        $statement = $this->pdo->prepare(
+            'SELECT schema_json FROM template_versions WHERE template_id = :template_id ORDER BY version DESC LIMIT 1'
+        );
+        $statement->execute(['template_id' => $template['id']]);
+        $row = $statement->fetch();
+        $schema = $row ? json_decode((string) $row['schema_json'], true) : [];
+        $legacy = ($schema['schema_version'] ?? null) !== 2;
+        $template['legacy'] = $legacy;
+        $template['selectable'] = !$legacy && !empty($template['published_version_id']);
+        $template['profile_count'] = is_array($schema['profiles'] ?? null) ? count($schema['profiles']) : 0;
+        $template['default_profile_id'] = $schema['default_profile_id'] ?? null;
+        $template['profiles'] = array_values(array_map(
+            static fn (array $profile): array => ['id' => (string) ($profile['id'] ?? ''), 'name' => (string) ($profile['name'] ?? '')],
+            is_array($schema['profiles'] ?? null) ? $schema['profiles'] : []
+        ));
+        return $template;
+    }
+
+    private function isLegacyTemplate(array $template): bool
+    {
+        foreach (($template['versions'] ?? []) as $version) {
+            if (($version['schema']['schema_version'] ?? null) === 2) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private function insertTemplateVersion(int $templateId, int $version, string $status, array $schema): int

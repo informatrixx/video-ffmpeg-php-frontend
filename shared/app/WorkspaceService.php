@@ -12,6 +12,7 @@ final class WorkspaceService
     private ArchiveAnalyzer $archiveAnalyzer;
     private TemplateEngine $templateEngine;
     private Repository $repository;
+    private FfmpegCapabilities $capabilities;
 
     public function __construct(
         Config $config,
@@ -27,29 +28,29 @@ final class WorkspaceService
         $this->archiveAnalyzer = $archiveAnalyzer;
         $this->templateEngine = $templateEngine;
         $this->repository = $repository;
+        $this->capabilities = new FfmpegCapabilities($config);
     }
 
     public function editorOptions(): array
     {
         $static = $this->config->static();
-        $legacy = json_decode((string) file_get_contents(APP_ROOT . 'config/decision_template.json'), true);
-
         return [
             'audio' => [
-                'codecs' => $static['audio']['codecs'] ?? [],
+                'codecs' => $this->capabilities->audioCodecs(),
                 'channels' => $static['audio']['channels'] ?? [],
                 'bitrate' => $static['audio']['bitrate'] ?? [],
                 'samplerate' => $static['audio']['samplerate'] ?? [],
                 'loudnorm' => $static['audio']['loudnorm'] ?? [],
             ],
             'video' => [
-                'codecs' => $static['video']['codecs'] ?? [],
+                'codecs' => $this->capabilities->videoCodecs(),
                 'nlmeans' => $static['video']['nlmeans'] ?? [],
-                'resize' => $legacy['video'] ?? [],
+                'resize' => ['0' => 'Original', '480' => '480p', '720' => '720p', '1080' => '1080p', '1440' => '1440p', '2160' => '4K'],
             ],
             'templates' => [
-                'variants' => $legacy['presets'] ?? [],
+                'profiles' => $this->repository->listSelectableTemplates(),
             ],
+            'stream_codecs' => $this->capabilities->streamCodecs(),
             'output_history' => $this->getOutputHistory(),
         ];
     }
@@ -102,7 +103,10 @@ final class WorkspaceService
                 'audio' => (string) (($selection['version']['schema']['naming']['audio'] ?? '') ?: ''),
                 'subtitle' => (string) (($selection['version']['schema']['naming']['subtitle'] ?? '') ?: ''),
             ],
-            'variant' => $variant ?: ($primaryPlan['variant'] ?? null),
+            'profile' => $primaryPlan['profile'] ?? ['id' => $variant, 'name' => $variant],
+            'options' => [
+                'overwrite' => false,
+            ],
             'job' => [
                 'title' => (string) ($primaryPlan['job']['title'] ?? $primaryAnalysis['base_name']),
                 'output_folder' => $effectiveOutputFolder,
@@ -224,12 +228,19 @@ final class WorkspaceService
         );
         $title = trim((string) ($plan['job']['title'] ?? $primarySource['base_name']));
         $this->rememberOutputFolder($outputFolder);
+        $overwrite = $this->toBool($plan['options']['overwrite'] ?? $plan['options']['overwrite_output'] ?? $payload['overwrite'] ?? false);
+        $planOptions = is_array($plan['options'] ?? null) ? $plan['options'] : [];
+        $planOptions['overwrite'] = $overwrite;
+        if (isset($planOptions['overwrite_output'])) {
+            $planOptions['overwrite_output'] = $overwrite;
+        }
 
         $finalPlan = [
             'type' => 'video',
             'schema_version' => 1,
             'template' => $plan['template'] ?? null,
-            'variant' => $plan['variant'] ?? null,
+            'profile' => $plan['profile'] ?? null,
+            'options' => $planOptions,
             'job' => [
                 'title' => $title !== '' ? $title : $primarySource['base_name'],
                 'output_folder' => $outputFolder,
@@ -469,6 +480,8 @@ final class WorkspaceService
                 'mode' => (string) ($output['mode'] ?? 'crf'),
                 'mode_value' => $output['mode_value'] ?? 23,
                 'preset' => (string) ($output['preset'] ?? 'slow'),
+                'profile' => (string) ($output['profile'] ?? ''),
+                'tune' => (string) ($output['tune'] ?? ''),
                 'crop' => (string) ($output['crop'] ?? 'auto'),
                 'resize' => $output['resize'] ?? '0',
                 'nlmeans' => (string) ($output['nlmeans'] ?? '0'),
@@ -571,7 +584,7 @@ final class WorkspaceService
 
     private function sanitizeVideoOutputs(array $outputs, array $analysisInputs): array
     {
-        $staticVideoCodecs = $this->config->static()['video']['codecs'] ?? [];
+        $staticVideoCodecs = $this->capabilities->videoCodecs();
         $sanitized = [];
 
         foreach ($outputs as $index => $output) {
@@ -612,6 +625,8 @@ final class WorkspaceService
                 'mode' => $mode,
                 'mode_value' => is_numeric($output['mode_value'] ?? null) ? $output['mode_value'] + 0 : 23,
                 'preset' => (string) ($output['preset'] ?? 'slow'),
+                'profile' => (string) ($output['profile'] ?? ''),
+                'tune' => (string) ($output['tune'] ?? ''),
                 'crop' => (string) ($output['crop'] ?? 'auto'),
                 'resize' => $output['resize'] ?? '0',
                 'nlmeans' => (string) ($output['nlmeans'] ?? '0'),
@@ -625,9 +640,7 @@ final class WorkspaceService
     private function sanitizeAudioOutputs(array $outputs, array $analysisInputs): array
     {
         $static = $this->config->static();
-        $audioCodecs = $static['audio']['codecs'] ?? [];
-        $channels = $static['audio']['channels'] ?? [];
-        $samplerates = array_map('strval', $static['audio']['samplerate'] ?? []);
+        $audioCodecs = $this->capabilities->audioCodecs();
         $loudnorm = array_keys($static['audio']['loudnorm'] ?? []);
         $sanitized = [];
 
@@ -654,18 +667,21 @@ final class WorkspaceService
             }
 
             $profile = $output['profile'] ?? null;
-            if ($profile !== null && isset($audioCodecs[$codec]['profile']) && !array_key_exists((string) $profile, $audioCodecs[$codec]['profile'])) {
-                $profile = array_key_first($audioCodecs[$codec]['profile']);
+            $profiles = $audioCodecs[$codec]['profiles'] ?? [];
+            if ($profile !== null && $profile !== '' && $profiles !== [] && !array_key_exists((string) $profile, $profiles)) {
+                $profile = array_key_first($profiles);
             }
 
             $channelValue = (string) ($output['channels'] ?? ($stream['channels']['count'] ?? 2));
-            if (!array_key_exists($channelValue, $channels) && !ctype_digit($channelValue)) {
-                $channelValue = (string) ($stream['channels']['count'] ?? 2);
+            $allowedChannels = $audioCodecs[$codec]['channels'] ?? [];
+            if ($allowedChannels !== [] && !array_key_exists($channelValue, $allowedChannels)) {
+                $channelValue = (string) array_key_first($allowedChannels);
             }
 
             $sampleRate = (string) ($output['samplerate'] ?? ($stream['sample_rate'] ?? '48000'));
-            if (!in_array($sampleRate, $samplerates, true) && !ctype_digit($sampleRate)) {
-                $sampleRate = (string) ($stream['sample_rate'] ?? '48000');
+            $allowedRates = array_map('strval', $audioCodecs[$codec]['samplerates'] ?? []);
+            if ($allowedRates !== [] && !in_array($sampleRate, $allowedRates, true)) {
+                $sampleRate = $allowedRates[0];
             }
 
             $loudnormValue = (string) ($output['loudnorm'] ?? '0');

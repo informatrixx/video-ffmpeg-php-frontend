@@ -36,6 +36,10 @@ final class QueueWorker
     private array $stderrTail = [];
     private float $lastProgressPercent = -1.0;
     private int $lastProgressEventAt = 0;
+    private float $lastProgressSeconds = 0.0;
+    private float $lastProgressSampleAt = 0.0;
+    private ?float $lastProgressSpeed = null;
+    private bool $progressHasReachedEndMarker = false;
     private ?string $lastReportSignature = null;
     private int $lastReportAt = 0;
     private array $backgroundAnalysisTasks = [];
@@ -96,6 +100,7 @@ final class QueueWorker
                 'stderr_tail' => $this->stderrTail,
                 'message' => 'Worker shutdown requested',
             ]);
+            $this->cleanupActiveCommandTemporaryOutput();
             $this->cleanupActiveProcess();
         }
 
@@ -131,12 +136,17 @@ final class QueueWorker
         $this->stderrTail = [];
         $this->lastProgressPercent = -1.0;
         $this->lastProgressEventAt = 0;
+        $this->lastProgressSeconds = 0.0;
+        $this->lastProgressSampleAt = 0.0;
+        $this->lastProgressSpeed = null;
+        $this->progressHasReachedEndMarker = false;
 
         try {
             $job = $this->prepareJob($job);
             $this->activeJob = $job;
             $command = $this->buildCommand($job);
             $this->activeCommand = $command;
+            $this->cleanupTemporaryOutputPath((string) ($command['temporary_output_path'] ?? null));
 
             $job = $this->repository->updateJobStatus($job['id'], 'running', 'Job starting', [
                 'output_folder' => $command['output']['folder'],
@@ -203,6 +213,7 @@ final class QueueWorker
                     'stderr_tail' => $this->stderrTail,
                     'message' => $throwable->getMessage(),
                 ]);
+                $this->cleanupActiveCommandTemporaryOutput();
                 $this->reportState('cancelled', [
                     'job_id' => $job['id'],
                     'message' => $throwable->getMessage(),
@@ -215,6 +226,7 @@ final class QueueWorker
                 'command' => $this->activeCommand['command'] ?? [],
                 'output_path' => $this->activeCommand['output_path'] ?? null,
             ]);
+            $this->cleanupActiveCommandTemporaryOutput();
             $this->reportState('failed', [
                 'job_id' => $job['id'],
                 'message' => $throwable->getMessage(),
@@ -329,12 +341,27 @@ final class QueueWorker
         if (in_array($job['status'], ['cancel_requested', 'cancelled'], true) || $this->shutdownRequested) {
             $this->repository->markJobCancelled($job['id'], $result);
             $this->reportState('cancelled', ['job_id' => $job['id']]);
+            $this->cleanupActiveCommandTemporaryOutput();
             $this->cleanupActiveProcess();
             return;
         }
 
         if ($exitCode === 0) {
-            $result = $this->updateCompletedOutputMetadata($job, $result);
+            if (($this->activeCommand['kind'] ?? 'ffmpeg') === 'ffmpeg') {
+                $result = $this->updateCompletedOutputMetadata($job, $result);
+                try {
+                    $result = $this->finalizeCompletedVideoOutput($result);
+                } catch (\Throwable $throwable) {
+                    $this->cleanupActiveCommandTemporaryOutput();
+                    $this->repository->markJobFailed($job['id'], $throwable->getMessage(), $result);
+                    $this->reportState('failed', [
+                        'job_id' => $job['id'],
+                        'message' => $throwable->getMessage(),
+                    ]);
+                    $this->cleanupActiveProcess();
+                    return;
+                }
+            }
             $this->repository->markJobCompleted($job['id'], $result);
             $this->reportState('completed', ['job_id' => $job['id']]);
             $this->cleanupActiveProcess();
@@ -344,6 +371,7 @@ final class QueueWorker
         $message = ($this->activeCommand['kind'] ?? null) === 'archive'
             ? 'Archive command exited with code ' . $exitCode
             : 'FFmpeg exited with code ' . $exitCode;
+        $this->cleanupActiveCommandTemporaryOutput();
         $this->repository->markJobFailed($job['id'], $message, $result);
         $this->reportState('failed', [
             'job_id' => $job['id'],
@@ -408,6 +436,8 @@ final class QueueWorker
 
     private function parseProgressBuffer(): void
     {
+        $this->stderrBuffer = (string) str_replace(["\r\n", "\r"], "\n", $this->stderrBuffer);
+
         while (($position = strpos($this->stderrBuffer, "\n")) !== false) {
             $line = trim(substr($this->stderrBuffer, 0, $position));
             $this->stderrBuffer = (string) substr($this->stderrBuffer, $position + 1);
@@ -417,7 +447,8 @@ final class QueueWorker
             }
 
             [$key, $value] = explode('=', $line, 2);
-            $this->progressPacket[$key] = $value;
+            $key = trim((string) $key);
+            $this->progressPacket[$key] = trim((string) $value);
 
             if ($key === 'progress') {
                 $this->emitProgressPacket($this->progressPacket);
@@ -432,18 +463,39 @@ final class QueueWorker
             return;
         }
 
+        $now = microtime(true);
         $duration = (float) ($this->activeJob['analysis']['info']['duration_seconds'] ?? 0.0);
-        $processedSeconds = $this->extractProcessedSeconds($packet);
         $progressValue = isset($packet['progress']) ? (string) $packet['progress'] : 'continue';
+        $isEndPacket = $progressValue === 'end';
+        $frame = $this->extractFrameNumber($packet);
+        $fps = $this->extractFps($packet);
+        $extractedSeconds = $this->extractProcessedSeconds($packet);
+        $processedSeconds = $this->resolveProcessedSeconds(
+            $extractedSeconds,
+            $now,
+            $isEndPacket,
+            $duration
+        );
+
         $percent = null;
         if ($duration > 0 && $processedSeconds !== null) {
             $percent = min(100.0, round(($processedSeconds / $duration) * 100, 2));
         }
-        if ($progressValue === 'end') {
-            $percent = 100.0;
+        if ($isEndPacket && $duration > 0.0) {
+            $processedSeconds = $duration;
+            $percent = min(99.99, $percent ?? 0.0);
+            $this->progressHasReachedEndMarker = true;
+        }
+
+        if ($percent !== null && $percent >= 100.0) {
+            $percent = 99.99;
         }
 
         $speed = $this->extractSpeed($packet);
+        if ($speed !== null) {
+            $this->lastProgressSpeed = $speed;
+        }
+
         $etaSeconds = null;
         if ($duration > 0 && $processedSeconds !== null && $speed !== null && $speed > 0) {
             $etaSeconds = max(0, (int) round(($duration - $processedSeconds) / $speed));
@@ -456,13 +508,12 @@ final class QueueWorker
             'duration_seconds' => $duration > 0 ? $duration : null,
             'speed' => isset($packet['speed']) ? (string) $packet['speed'] : null,
             'eta_seconds' => $etaSeconds,
-            'frame' => isset($packet['frame']) ? (int) $packet['frame'] : null,
-            'fps' => isset($packet['fps']) && is_numeric($packet['fps']) ? (float) $packet['fps'] : null,
+            'frame' => $frame,
+            'fps' => $fps,
             'bitrate' => $packet['bitrate'] ?? null,
         ];
 
         $emitEvent = false;
-        $now = time();
         if ($progressValue === 'end') {
             $emitEvent = true;
         } elseif ($percent !== null && ($this->lastProgressPercent < 0 || ($percent - $this->lastProgressPercent) >= 5)) {
@@ -476,29 +527,210 @@ final class QueueWorker
             $this->lastProgressPercent = $percent;
         }
         if ($emitEvent) {
-            $this->lastProgressEventAt = $now;
+            $this->lastProgressEventAt = (int) $now;
         }
     }
 
     private function extractProcessedSeconds(array $packet): ?float
     {
         if (!empty($packet['out_time'])) {
-            $parts = explode(':', (string) $packet['out_time']);
-            if (count($parts) === 3) {
-                return ((float) $parts[0] * 3600) + ((float) $parts[1] * 60) + (float) $parts[2];
-            }
+            return $this->parseOutTimeToSeconds((string) $packet['out_time']);
         }
 
-        if (isset($packet['out_time_us']) && is_numeric($packet['out_time_us'])) {
-            return ((float) $packet['out_time_us']) / 1000000.0;
+        if (isset($packet['out_time_us']) && $this->isNumericProgressValue($packet['out_time_us'])) {
+            return $this->parseNumericProgressValue($packet['out_time_us']) / 1_000_000.0;
         }
 
-        if (isset($packet['out_time_ms']) && is_numeric($packet['out_time_ms'])) {
-            $value = (float) $packet['out_time_ms'];
-            return $value > 100000 ? $value / 1000000.0 : $value / 1000.0;
+        if (isset($packet['out_time_ms']) && $this->isNumericProgressValue($packet['out_time_ms'])) {
+            return $this->parseOutTimeMsToSeconds((string) $packet['out_time_ms']);
         }
 
         return null;
+    }
+
+    private function parseOutTimeToSeconds(string $value): ?float
+    {
+        $value = trim($value);
+        if ($value === '' || $value === 'N/A') {
+            return null;
+        }
+
+        $normalized = str_replace(',', '.', $value);
+        $parts = explode(':', $normalized);
+        if (count($parts) !== 3) {
+            if (is_numeric($normalized)) {
+                return (float) $normalized;
+            }
+
+            return null;
+        }
+
+        if (!$this->isNumericProgressValue($parts[0]) || !$this->isNumericProgressValue($parts[1]) || !$this->isNumericProgressValue($parts[2])) {
+            return null;
+        }
+
+        return ((float) $parts[0] * 3600.0) + ((float) $parts[1] * 60.0) + (float) $parts[2];
+    }
+
+    private function parseOutTimeMsToSeconds(string $value): ?float
+    {
+        $normalized = $this->parseNumericProgressValue($value);
+        if ($normalized === null) {
+            return null;
+        }
+
+        $candidateAsMicroseconds = $normalized / 1_000_000.0;
+        $candidateAsMilliseconds = $normalized / 1000.0;
+
+        $duration = (float) ($this->activeJob['analysis']['info']['duration_seconds'] ?? 0.0);
+        if ($duration > 0.0) {
+            if ($candidateAsMicroseconds <= $duration + 120.0) {
+                return $candidateAsMicroseconds;
+            }
+
+            if ($candidateAsMilliseconds <= $duration + 120.0) {
+                return $candidateAsMilliseconds;
+            }
+        }
+
+        if ($normalized > 100_000) {
+            return $candidateAsMicroseconds;
+        }
+
+        return $candidateAsMilliseconds;
+    }
+
+    private function resolveProcessedSeconds(?float $packetSeconds, float $sampleAt, bool $isEndPacket, float $duration): ?float
+    {
+        if ($duration <= 0.0) {
+            return $packetSeconds;
+        }
+
+        if ($isEndPacket) {
+            $this->progressHasReachedEndMarker = true;
+            return $duration;
+        }
+
+        $packetSeconds = $this->sanitizeProcessedSecondsCandidate($packetSeconds, $duration);
+        if ($this->progressHasReachedEndMarker) {
+            return $this->resolveProcessedSecondsFallback($duration, $sampleAt, 0.001);
+        }
+
+        if ($packetSeconds === null) {
+            return $this->resolveProcessedSecondsFallback($duration, $sampleAt, 0.001);
+        }
+
+        if ($packetSeconds <= 0.0) {
+            return $this->resolveProcessedSecondsFallback($duration, $sampleAt, 0.001);
+        }
+
+        if ($this->lastProgressSeconds <= 0.0 && $packetSeconds >= ($duration * 0.95)) {
+            return $this->resolveProcessedSecondsFallback($duration, $sampleAt, 0.001);
+        }
+
+        if ($packetSeconds >= $duration) {
+            return $this->resolveProcessedSecondsFallback($duration, $sampleAt, 0.001);
+        }
+
+        if ($this->lastProgressSeconds > 0.0 && $packetSeconds < $this->lastProgressSeconds) {
+            return $this->resolveProcessedSecondsFallback($duration, $sampleAt, 0.001);
+        }
+
+        if ($this->lastProgressSeconds > 0.0 && $this->lastProgressSampleAt > 0.0) {
+            $elapsed = $sampleAt - $this->lastProgressSampleAt;
+            if ($elapsed > 0.0) {
+                $maxAdvance = $this->calculateMaxProgressAdvance($elapsed);
+                if (($packetSeconds - $this->lastProgressSeconds) > $maxAdvance) {
+                    return $this->resolveProcessedSecondsFallback($duration, $sampleAt, 0.001);
+                }
+            }
+        }
+
+        if ($this->lastProgressSeconds > 0.0 && $packetSeconds < ($this->lastProgressSeconds + 0.0001)) {
+            return $this->lastProgressSeconds;
+        }
+
+        $this->lastProgressSeconds = $packetSeconds;
+        $this->lastProgressSampleAt = $sampleAt;
+        return $packetSeconds;
+    }
+
+    private function sanitizeProcessedSecondsCandidate(?float $candidate, float $duration): ?float
+    {
+        if ($candidate === null) {
+            return null;
+        }
+
+        if (!is_finite($candidate)) {
+            return null;
+        }
+
+        if ($candidate < 0.0) {
+            return null;
+        }
+
+        if ($candidate > $duration) {
+            return $duration;
+        }
+
+        return $candidate;
+    }
+
+    private function resolveProcessedSecondsFallback(float $duration, float $sampleAt, float $reserveSeconds): ?float
+    {
+        if ($duration <= 0.0) {
+            return null;
+        }
+
+        $maxAllowed = $duration - $reserveSeconds;
+        if ($this->lastProgressSeconds >= $maxAllowed) {
+            return $maxAllowed;
+        }
+
+        if ($this->lastProgressSeconds <= 0.0 || $this->lastProgressSampleAt <= 0.0) {
+            return $this->lastProgressSeconds > 0.0 ? $this->lastProgressSeconds : 0.0;
+        }
+
+        $elapsed = $sampleAt - $this->lastProgressSampleAt;
+        if ($elapsed <= 0.0) {
+            return $this->lastProgressSeconds;
+        }
+
+        $speed = $this->lastProgressSpeed;
+        if ($speed === null || $speed <= 0.0) {
+            $speed = 0.1;
+        }
+
+        $estimate = $this->lastProgressSeconds + ($speed * $elapsed);
+        if ($estimate < 0.0) {
+            return $this->lastProgressSeconds;
+        }
+
+        if ($estimate > $maxAllowed) {
+            $estimate = $maxAllowed;
+        }
+
+        if ($estimate > $this->lastProgressSeconds) {
+            $this->lastProgressSeconds = $estimate;
+            $this->lastProgressSampleAt = $sampleAt;
+        }
+
+        return $this->lastProgressSeconds;
+    }
+
+    private function calculateMaxProgressAdvance(float $elapsed): float
+    {
+        if ($elapsed <= 0.0) {
+            return 0.0;
+        }
+
+        $speed = $this->lastProgressSpeed;
+        if ($speed === null || $speed <= 0.0) {
+            $speed = 0.1;
+        }
+
+        $maxSpeed = max(0.05, min(8.0, $speed * 1.5));
+        return $elapsed * $maxSpeed;
     }
 
     private function extractSpeed(array $packet): ?float
@@ -507,8 +739,75 @@ final class QueueWorker
             return null;
         }
 
-        $speed = rtrim((string) $packet['speed'], 'x');
-        return is_numeric($speed) ? (float) $speed : null;
+        if (!is_scalar($packet['speed'])) {
+            return null;
+        }
+
+        $speed = trim((string) $packet['speed']);
+        if ($speed === '') {
+            return null;
+        }
+
+        if (preg_match('/^(?<value>[+-]?\d+(?:[\\.,]\d+)?)/', $speed, $matches) === 1) {
+            return (float) str_replace(',', '.', $matches['value']);
+        }
+
+        return null;
+    }
+
+    private function extractFrameNumber(array $packet): ?int
+    {
+        if (!isset($packet['frame'])) {
+            return null;
+        }
+
+        if (!is_scalar($packet['frame']) || !$this->isNumericProgressValue($packet['frame'])) {
+            return null;
+        }
+
+        $value = (float) $this->parseNumericProgressValue($packet['frame']);
+        if ($value < 0.0) {
+            return null;
+        }
+
+        return (int) floor($value);
+    }
+
+    private function extractFps(array $packet): ?float
+    {
+        if (!isset($packet['fps'])) {
+            return null;
+        }
+
+        if (!is_scalar($packet['fps'])) {
+            return null;
+        }
+
+        $value = $this->parseNumericProgressValue((string) $packet['fps']);
+        if ($value === null) {
+            return null;
+        }
+
+        if ($value <= 0.0) {
+            return null;
+        }
+
+        return $value;
+    }
+
+    private function isNumericProgressValue(mixed $value): bool
+    {
+        if (!is_scalar($value)) {
+            return false;
+        }
+
+        return $this->parseNumericProgressValue((string) $value) !== null;
+    }
+
+    private function parseNumericProgressValue(string $value): ?float
+    {
+        $normalized = str_replace(',', '.', trim($value));
+        return is_numeric($normalized) ? (float) $normalized : null;
     }
 
     private function collectStderrTail(string $chunk): void
@@ -565,6 +864,119 @@ final class QueueWorker
         $this->stderrTail = [];
         $this->lastProgressPercent = -1.0;
         $this->lastProgressEventAt = 0;
+        $this->lastProgressSeconds = 0.0;
+        $this->lastProgressSampleAt = 0.0;
+        $this->lastProgressSpeed = null;
+        $this->progressHasReachedEndMarker = false;
+    }
+
+    private function cleanupActiveCommandTemporaryOutput(): void
+    {
+        $activeCommand = is_array($this->activeCommand) ? $this->activeCommand : [];
+        $this->cleanupTemporaryOutputPath(
+            (string) ($activeCommand['temporary_output_path'] ?? $activeCommand['output_path'] ?? null)
+        );
+    }
+
+    private function cleanupTemporaryOutputPath(?string $temporaryPath): void
+    {
+        if ($temporaryPath === null || $temporaryPath === '') {
+            return;
+        }
+
+        $baseName = basename($temporaryPath);
+        if (!str_starts_with($baseName, '.quma.')) {
+            return;
+        }
+
+        if (is_file($temporaryPath)) {
+            @unlink($temporaryPath);
+        }
+    }
+
+    private function finalizeCompletedVideoOutput(array $result): array
+    {
+        $activeCommand = is_array($this->activeCommand) ? $this->activeCommand : [];
+        $temporaryPath = (string) (
+            $activeCommand['temporary_output_path']
+            ?? $result['temporary_output_path']
+            ?? $result['output_path']
+            ?? ''
+        );
+        $finalPath = (string) (
+            $activeCommand['final_output_path']
+            ?? $result['final_output_path']
+            ?? ($activeCommand['output']['path'] ?? '')
+        );
+
+        if ($temporaryPath === '' || $finalPath === '') {
+            return $result;
+        }
+
+        if (!is_file($temporaryPath)) {
+            throw new \RuntimeException('Temporary output file not found: ' . $temporaryPath);
+        }
+
+        $strategy = $this->resolveOutputConflictStrategy($activeCommand);
+        if (file_exists($finalPath)) {
+            if ($strategy === 'overwrite') {
+                if (!@unlink($finalPath)) {
+                    throw new \RuntimeException('Failed to overwrite existing output file: ' . $finalPath);
+                }
+            } else {
+                throw new \RuntimeException('Final output file already exists: ' . $finalPath);
+            }
+        }
+
+        if (!rename($temporaryPath, $finalPath)) {
+            throw new \RuntimeException('Failed to move temporary output to final location');
+        }
+
+        $result['output_path'] = $finalPath;
+        $result['temporary_output_path'] = $temporaryPath;
+        $result['final_output_path'] = $finalPath;
+
+        return $result;
+    }
+
+    private function resolveOutputConflictStrategy(array $activeCommand): string
+    {
+        $plan = is_array($this->activeJob['compiled_plan'] ?? null)
+            ? $this->activeJob['compiled_plan']
+            : (is_array($activeCommand['compiled_plan'] ?? null) ? $activeCommand['compiled_plan'] : []);
+        if (!is_array($plan)) {
+            $plan = [];
+        }
+
+        $compiledOverride = $activeCommand['output_file_exists_strategy'] ?? null;
+        if (is_string($compiledOverride)) {
+            $compiledOverride = strtolower(trim($compiledOverride));
+            if (in_array($compiledOverride, ['move', 'overwrite', 'error'], true)) {
+                return $compiledOverride;
+            }
+        }
+
+        $options = is_array($plan['options'] ?? null) ? $plan['options'] : [];
+        $override = $options['overwrite_output'] ?? $options['overwrite'] ?? null;
+        if (is_bool($override)) {
+            return $override ? 'overwrite' : 'move';
+        }
+
+        if (is_string($override)) {
+            $normalized = strtolower(trim($override));
+            if (in_array($normalized, ['1', 'true', 'yes', 'on'], true)) {
+                return 'overwrite';
+            }
+            if (in_array($normalized, ['0', 'false', 'no', 'off'], true)) {
+                return 'move';
+            }
+        }
+
+        if (is_numeric($override)) {
+            return (int) $override !== 0 ? 'overwrite' : 'move';
+        }
+
+        return $this->config->outputFileExistsStrategy();
     }
 
     private function updateCompletedOutputMetadata(array $job, array $result): array

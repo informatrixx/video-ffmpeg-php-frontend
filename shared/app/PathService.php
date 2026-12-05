@@ -186,12 +186,15 @@ final class PathService
         return $fileName;
     }
 
-    public function resolveOutputPath(string $folder, string $fileName): array
+    public function resolveOutputPath(string $folder, string $fileName, ?string $strategy = null): array
     {
         $folder = $this->assertOutputFolder($folder);
         $fileName = $this->normalizeOutputFileName($fileName);
         $candidate = $folder . '/' . $fileName;
-        $strategy = $this->config->outputFileExistsStrategy();
+        $strategy = strtolower((string) $strategy);
+        if (!in_array($strategy, ['move', 'overwrite', 'error'], true)) {
+            $strategy = $this->config->outputFileExistsStrategy();
+        }
 
         if (!file_exists($candidate) || $strategy === 'overwrite') {
             return [

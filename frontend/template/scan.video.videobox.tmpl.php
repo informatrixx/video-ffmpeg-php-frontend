@@ -23,7 +23,7 @@
 ?>
 <selectButtons>
 	<selectButton index='##VAR:index+##' streamindex='##DATA:streamIndex##' active onclick='showTab(this)'>
-		<input type='checkbox' name='map[##VAR:index##]' value='##VAR:fileIndex##:##DATA:streamIndex##' checked> ##DATA:resolutionName## (##DATA:width##x##DATA:height##), ##DATA:codec:name##
+		<input type='checkbox' name='map[##VAR:index##]' value='##VAR:fileIndex##:##DATA:streamIndex##' checked> ##DATA:resolutionName## (##DATA:width##x##DATA:height##), ##DATA:codec:name##, ##DATA:title##
 	</selectButton>
 </selectButtons>
 <selectContent index='##VAR:index##' streamindex='##DATA:streamIndex##' video>

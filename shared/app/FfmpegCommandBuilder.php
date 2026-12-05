@@ -8,11 +8,13 @@ final class FfmpegCommandBuilder
 {
     private Config $config;
     private PathService $paths;
+    private FfmpegCapabilities $capabilities;
 
     public function __construct(Config $config, PathService $paths)
     {
         $this->config = $config;
         $this->paths = $paths;
+        $this->capabilities = new FfmpegCapabilities($config);
     }
 
     public function build(array $job): array
@@ -59,10 +61,13 @@ final class FfmpegCommandBuilder
 
         $primaryInput = $preparedInputs[0];
         $outputFolder = $this->paths->assertWritableOutputFolder((string) ($job['output_folder'] ?? ($plan['job']['output_folder'] ?? '')));
+        $outputConflictStrategy = $this->resolveOutputConflictStrategy($plan);
         $resolvedOutput = $this->paths->resolveOutputPath(
             $outputFolder,
-            (string) ($job['output_file'] ?? ($plan['job']['output_file'] ?? 'output.mkv'))
+            (string) ($job['output_file'] ?? ($plan['job']['output_file'] ?? 'output.mkv')),
+            $outputConflictStrategy
         );
+        $temporaryOutput = $this->buildTemporaryOutputPath($resolvedOutput, $job);
 
         $command = [
             $this->config->ffmpegPath(),
@@ -104,10 +109,22 @@ final class FfmpegCommandBuilder
             $command[] = $codec;
 
             if ($codec !== 'copy') {
+                $codecOptions = $this->capabilities->videoCodecs()[$codec] ?? [];
                 $preset = trim((string) ($output['preset'] ?? ''));
                 if ($preset !== '') {
-                    $command[] = '-preset:v:' . $videoIndex;
+                    $command[] = '-' . ($codecOptions['preset_option'] ?? 'preset') . ':v:' . $videoIndex;
                     $command[] = $preset;
+                }
+
+                $profile = trim((string) ($output['profile'] ?? ''));
+                if ($profile !== '') {
+                    $command[] = '-profile:v:' . $videoIndex;
+                    $command[] = $profile;
+                }
+                $tune = trim((string) ($output['tune'] ?? ''));
+                if ($tune !== '') {
+                    $command[] = '-tune:v:' . $videoIndex;
+                    $command[] = $tune;
                 }
 
                 $mode = strtolower((string) ($output['mode'] ?? 'crf'));
@@ -247,7 +264,7 @@ final class FfmpegCommandBuilder
         }
 
         $command = $this->appendOutputContainerOptions($command, $resolvedOutput, $job);
-        $command[] = $resolvedOutput['path'];
+        $command[] = $temporaryOutput['path'];
 
         return [
             'command' => $command,
@@ -257,9 +274,64 @@ final class FfmpegCommandBuilder
                 static fn (array $input): string => $input['source_path'],
                 $preparedInputs
             ),
+            'output_file_exists_strategy' => $outputConflictStrategy,
             'output' => $resolvedOutput,
-            'output_path' => $resolvedOutput['path'],
+            'output_path' => $temporaryOutput['path'],
+            'final_output' => $resolvedOutput,
+            'final_output_path' => $resolvedOutput['path'],
+            'temporary_output' => $temporaryOutput,
+            'temporary_output_path' => $temporaryOutput['path'],
         ];
+    }
+
+    private function buildTemporaryOutputPath(array $resolvedOutput, array $job): array
+    {
+        $folder = rtrim((string) ($resolvedOutput['folder'] ?? ''), '/');
+        $finalFileName = (string) ($resolvedOutput['file_name'] ?? 'output.mkv');
+        $jobToken = trim((string) ($job['id'] ?? ''));
+        if ($jobToken === '') {
+            $jobToken = 'job-' . substr(sha1((string) microtime(true)), 0, 12);
+        }
+
+        $jobToken = preg_replace('/[^A-Za-z0-9._-]/', '-', $jobToken) ?? 'job';
+        if ($jobToken === '' || $jobToken === '-') {
+            $jobToken = 'job';
+        }
+
+        return [
+            'folder' => $folder,
+            'file_name' => '.quma.' . $jobToken . '.' . $finalFileName,
+            'path' => $folder . '/.quma.' . $jobToken . '.' . $finalFileName,
+        ];
+    }
+
+    private function resolveOutputConflictStrategy(array $plan): string
+    {
+        $options = $plan['options'] ?? [];
+        if (!is_array($options)) {
+            $options = [];
+        }
+
+        $override = $options['overwrite_output'] ?? $options['overwrite'] ?? null;
+        if (is_bool($override)) {
+            return $override ? 'overwrite' : 'move';
+        }
+
+        if (is_string($override)) {
+            $override = strtolower(trim($override));
+            if (in_array($override, ['1', 'true', 'yes', 'on'], true)) {
+                return 'overwrite';
+            }
+            if (in_array($override, ['0', 'false', 'no', 'off'], true)) {
+                return 'move';
+            }
+        }
+
+        if (is_numeric($override)) {
+            return (int) $override !== 0 ? 'overwrite' : 'move';
+        }
+
+        return $this->config->outputFileExistsStrategy();
     }
 
     private function resolveInputMap(array $output, array $inputIndexes): ?string

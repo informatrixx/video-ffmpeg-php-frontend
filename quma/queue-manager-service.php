@@ -736,7 +736,7 @@
 					$aConvertString .= ' -metadata:s:a "_STATISTICS_TAGS=DURATION BPS" \\' . PHP_EOL;
 
 					$aOutFolder = rtrim(string: $aItemSettings['outfolder'], characters: '/') . '/';
-					$aOutFile = '.quma.ffmpeg.' . $aItemSettings['outfile'];
+					$aOutFile = '.quma.' . $aItemSettings['outfile'];
 					$aConvertString .= " " . escapeshellarg("$aOutFolder$aOutFile") . PHP_EOL;
 					
 					//Add itemID to scan list for identification
@@ -1098,7 +1098,7 @@
 						case QUMA_STATUS_CONVERT:
 							//Conversion done...
 							$aOutFolder = rtrim(string: $aItemSettings['outfolder'], characters: '/') . '/';
-							$aTempOutFile = '.quma.ffmpeg.' . $aItemSettings['outfile'];
+					$aTempOutFile = '.quma.' . $aItemSettings['outfile'];
 							$aOutFile = $aItemSettings['outfile'];
 							
 							_msg(message: "Move $aTempOutFile -> $aOutFile", CRF: '');

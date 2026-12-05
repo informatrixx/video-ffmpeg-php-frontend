@@ -23,20 +23,11 @@ function api_runtime(): Runtime
 function api_template_selection(Runtime $runtime, ?int $templateId, ?int $versionId): array
 {
     $selected = $runtime->repository()->getPublishedTemplate($templateId);
-    if ($versionId === null) {
+    if ($versionId === null || (int) ($selected['version']['id'] ?? 0) === $versionId) {
         return $selected;
     }
 
-    foreach ($selected['template']['versions'] as $version) {
-        if ((int) $version['id'] === $versionId) {
-            return [
-                'template' => $selected['template'],
-                'version' => $version,
-            ];
-        }
-    }
-
-    throw new RuntimeException('Template version not found');
+    throw new RuntimeException('Only the published template version can be used for new jobs');
 }
 
 function api_bootstrap_payload(Runtime $runtime): array
@@ -53,7 +44,7 @@ function api_bootstrap_payload(Runtime $runtime): array
             'output' => $runtime->config()->outputRoots(),
         ],
         'editor_options' => $runtime->workspace()->editorOptions(),
-        'templates' => $runtime->repository()->listTemplates(),
+        'templates' => $runtime->repository()->listSelectableTemplates(),
         'last_event_id' => $runtime->repository()->latestRuntimeEventId(),
     ];
     $auth->releaseSession();
@@ -157,7 +148,7 @@ function api_plan_validation_messages(Runtime $runtime, array $analysis, array $
 
     $outputPath = $resolved['output_path'];
     if ($outputPath !== '' && file_exists($outputPath)) {
-        $strategy = $runtime->config()->outputFileExistsStrategy();
+        $strategy = api_resolve_output_conflict_strategy($runtime, $plan);
         $messages[] = match ($strategy) {
             'overwrite' => api_validation_message('warning', 'output_exists_overwrite', 'Die Zieldatei existiert bereits und wird ueberschrieben.'),
             'error' => api_validation_message('error', 'output_exists_error', 'Die Zieldatei existiert bereits und der Job wird so fehlschlagen.'),
@@ -166,6 +157,32 @@ function api_plan_validation_messages(Runtime $runtime, array $analysis, array $
     }
 
     return $messages;
+}
+
+function api_resolve_output_conflict_strategy(Runtime $runtime, array $plan): string
+{
+    $options = is_array($plan['options'] ?? null) ? $plan['options'] : [];
+    $override = $options['overwrite_output'] ?? $options['overwrite'] ?? null;
+
+    if (is_bool($override)) {
+        return $override ? 'overwrite' : 'move';
+    }
+
+    if (is_string($override)) {
+        $normalized = strtolower(trim($override));
+        if (in_array($normalized, ['1', 'true', 'yes', 'on'], true)) {
+            return 'overwrite';
+        }
+        if (in_array($normalized, ['0', 'false', 'no', 'off'], true)) {
+            return 'move';
+        }
+    }
+
+    if (is_numeric($override)) {
+        return (int) $override !== 0 ? 'overwrite' : 'move';
+    }
+
+    return $runtime->config()->outputFileExistsStrategy();
 }
 
 function api_enabled_outputs(array $outputs): int

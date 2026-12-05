@@ -15,8 +15,10 @@
             recursive: false,
             outputFolder: '',
             label: '',
+            titlePattern: '',
             templateId: '',
             variant: '',
+            overwrite: false,
         },
         batchPreviewItems: [],
         lastLoadedBatchFolder: '',
@@ -67,8 +69,10 @@
         els.sourceFolderDisplay = document.getElementById('sourceFolderDisplay');
         els.loadBatchBtn = document.getElementById('loadBatchBtn');
         els.previewBatchBtn = document.getElementById('previewBatchBtn');
-        els.applyOutputFolderToAllBtn = document.getElementById('applyOutputFolderToAllBtn');
+        els.batchTitlePattern = document.getElementById('batchTitlePattern');
+        els.applyTitlePatternBtn = document.getElementById('applyTitlePatternBtn');
         els.batchTemplateSelect = document.getElementById('batchTemplateSelect');
+        els.batchProfileSelect = document.getElementById('batchProfileSelect');
         els.batchPreviewTableBody = document.querySelector('#batchPreviewTable tbody');
         els.batchesTableBody = document.querySelector('#batchesTable tbody');
         els.loadOlderBatchesBtn = document.getElementById('loadOlderBatchesBtn');
@@ -104,7 +108,7 @@
         els.batchForm.addEventListener('click', handleBatchFormClick);
         els.loadBatchBtn.addEventListener('click', () => loadBatchPreview(false));
         els.previewBatchBtn.addEventListener('click', () => loadBatchPreview(true));
-        els.applyOutputFolderToAllBtn.addEventListener('click', applyCurrentOutputFolderToAll);
+        els.applyTitlePatternBtn.addEventListener('click', applyTitlePatternToList);
         els.batchForm.addEventListener('submit', handleBatchCreate);
         els.batchPreviewTableBody.addEventListener('input', handleBatchPreviewChange);
         els.batchPreviewTableBody.addEventListener('change', handleBatchPreviewChange);
@@ -509,18 +513,20 @@
 
     function renderBatchForm() {
         syncTemplateSelect(els.batchTemplateSelect, state.batchSettings.templateId);
+        syncProfileSelect(els.batchProfileSelect, state.batchSettings.templateId, state.batchSettings.variant);
         els.sourceFolderDisplay.value = state.batchSettings.sourceFolder || '';
 
         formField('recursive').checked = Boolean(state.batchSettings.recursive);
         formField('output_folder').value = state.batchSettings.outputFolder;
         formField('label').value = state.batchSettings.label;
-        formField('variant').value = state.batchSettings.variant;
+        els.batchTitlePattern.value = state.batchSettings.titlePattern;
+        formField('overwrite').checked = Boolean(state.batchSettings.overwrite);
     }
 
     function renderBatchPreview() {
         clear(els.batchPreviewTableBody);
         if (state.batchPreviewItems.length === 0) {
-            els.batchPreviewTableBody.appendChild(createTableEmptyRow(8, 'Noch keine Batch-Vorschau geladen.'));
+            els.batchPreviewTableBody.appendChild(createTableEmptyRow(6, 'Noch keine Batch-Vorschau geladen.'));
             return;
         }
 
@@ -535,12 +541,6 @@
                 }),
             ]));
             row.appendChild(createElement('td', { text: item.analysis.file_name || basename(item.source_path) }));
-            row.appendChild(createElement('td', {}, [
-                createElement('div', {
-                    className: 'path-cell',
-                    text: item.relative_source_path || basename(item.source_path),
-                }),
-            ]));
             row.appendChild(createElement('td', {}, [
                 createElement('input', {
                     attrs: { type: 'text' },
@@ -568,27 +568,6 @@
                 }),
             ]));
 
-            const outputFolderCell = createElement('td');
-            outputFolderCell.appendChild(createElement('div', { className: 'field-action-row compact-field-action-row' }, [
-                createElement('input', {
-                    attrs: { type: 'text', list: 'outputHistory' },
-                    dataset: { previewField: 'output_folder' },
-                    value: item.output_folder || '',
-                }),
-                createElement('button', {
-                    className: 'ghost-button',
-                    text: 'Wählen',
-                    attrs: { type: 'button' },
-                    dataset: { action: 'choose-row-output-folder', previewIndex: index },
-                }),
-            ]));
-            if (item.default_output_folder && item.default_output_folder !== item.output_folder) {
-                outputFolderCell.appendChild(createElement('div', {
-                    className: 'subtle-row',
-                    text: `Default: ${item.default_output_folder}`,
-                }));
-            }
-            row.appendChild(outputFolderCell);
             row.appendChild(createElement('td', {
                 className: hasValidationLevel(item.validation_messages, 'error') ? 'warning-copy' : 'muted-copy',
                 text: formatValidationMessages(item.validation_messages),
@@ -738,7 +717,8 @@
                 recursive: Boolean(state.batchSettings.recursive),
                 output_folder: state.batchSettings.outputFolder,
                 template_id: Number(state.batchSettings.templateId || firstTemplateId()),
-                variant: state.batchSettings.variant,
+                profile_id: state.batchSettings.variant,
+                overwrite: Boolean(state.batchSettings.overwrite),
             };
 
             if (
@@ -789,14 +769,15 @@
                 body: JSON.stringify({
                     csrf_token: state.csrfToken,
                     label: state.batchSettings.label || null,
-                    source_folder: state.batchSettings.sourceFolder,
-                    recursive: Boolean(state.batchSettings.recursive),
-                    output_folder: state.batchSettings.outputFolder,
-                    template_id: Number(state.batchSettings.templateId || firstTemplateId()),
-                    variant: state.batchSettings.variant,
-                    items: serializePreviewItems(),
-                }),
-            });
+                source_folder: state.batchSettings.sourceFolder,
+                recursive: Boolean(state.batchSettings.recursive),
+                output_folder: state.batchSettings.outputFolder,
+                template_id: Number(state.batchSettings.templateId || firstTemplateId()),
+                profile_id: state.batchSettings.variant,
+                overwrite: Boolean(state.batchSettings.overwrite),
+                items: serializePreviewItems(),
+            }),
+        });
 
             renderAuthBanner('Batch angelegt.');
             state.batchPreviewItems = [];
@@ -809,30 +790,26 @@
         }
     }
 
-    async function applyCurrentOutputFolderToAll() {
+    function applyTitlePatternToList() {
         syncBatchSettingsFromForm();
-        if (!state.batchSettings.outputFolder) {
-            renderAuthBanner('Bitte zuerst einen Ausgabeordner wählen.');
+        const pattern = state.batchSettings.titlePattern.trim();
+        if (!pattern.includes('{Nr}')) {
+            renderAuthBanner('Das Titel-Schema muss den Platzhalter {Nr} enthalten.');
             return;
         }
 
         if (state.batchPreviewItems.length === 0) {
-            renderAuthBanner('Der Ausgabeordner ist als globaler Default gespeichert. Nach dem Einlesen kann er auf alle Dateien angewendet werden.');
+            renderAuthBanner('Bitte zuerst eine Batch-Vorschau erzeugen.');
             return;
         }
 
-        state.batchPreviewItems.forEach((item) => {
-            item.output_folder = state.batchSettings.outputFolder;
+        state.batchPreviewItems.forEach((item, index) => {
+            item.title = pattern.replaceAll('{Nr}', String(index + 1).padStart(2, '0'));
             item.overrides = item.overrides || {};
-            item.overrides.output_folder = true;
+            item.overrides.title = true;
         });
-
-        try {
-            await loadBatchPreview(true);
-            renderAuthBanner('Ausgabeordner auf alle Dateien angewendet.');
-        } catch (error) {
-            renderAuthBanner(error.message);
-        }
+        renderBatchPreview();
+        renderAuthBanner('Titel-Schema auf die Batch-Liste angewendet.');
     }
 
     function handleBatchPreviewChange(event) {
@@ -874,13 +851,6 @@
             return;
         }
 
-        if (button.dataset.action === 'choose-row-output-folder') {
-            try {
-                await openOutputFolderModal(`row:${button.dataset.previewIndex}`);
-            } catch (error) {
-                renderAuthBanner(error.message);
-            }
-        }
     }
 
     async function handleBatchAction(event) {
@@ -916,9 +886,17 @@
         state.batchSettings.recursive = Boolean(formField('recursive').checked);
         state.batchSettings.outputFolder = formField('output_folder').value;
         state.batchSettings.label = formField('label').value;
+        state.batchSettings.titlePattern = els.batchTitlePattern.value;
         state.batchSettings.templateId = formField('template_id').value;
-        state.batchSettings.variant = formField('variant').value;
+        state.batchSettings.variant = formField('profile_id').value;
+        const template = state.templates.find((item) => String(item.id) === String(state.batchSettings.templateId));
+        if (template && !(template.profiles || []).some((profile) => profile.id === state.batchSettings.variant)) {
+            state.batchSettings.variant = template.default_profile_id || template.profiles?.[0]?.id || '';
+            syncProfileSelect(els.batchProfileSelect, state.batchSettings.templateId, state.batchSettings.variant);
+        }
+        state.batchSettings.overwrite = Boolean(formField('overwrite').checked);
         state.batchSettings.sourceFolder = els.sourceFolderDisplay.value || state.batchSettings.sourceFolder;
+        syncItemOverwriteSettings();
     }
 
     async function handleBatchFormClick(event) {
@@ -964,15 +942,6 @@
         if (state.outputFolderModal.target === 'batch') {
             state.batchSettings.outputFolder = folder;
             renderBatchForm();
-        } else if (String(state.outputFolderModal.target).startsWith('row:')) {
-            const index = Number(String(state.outputFolderModal.target).split(':')[1]);
-            const item = state.batchPreviewItems[index];
-            if (item) {
-                item.output_folder = folder;
-                item.overrides = item.overrides || {};
-                item.overrides.output_folder = true;
-                renderBatchPreview();
-            }
         }
 
         closeOutputFolderModal();
@@ -994,7 +963,7 @@
                 method: 'POST',
                 body: JSON.stringify({
                     csrf_token: state.csrfToken,
-                    parent_folder: state.outputFolderModal.folder || firstOutputRoot(),
+                    parent_path: state.outputFolderModal.folder || firstOutputRoot(),
                     folder_name: formData.get('folder_name'),
                 }),
             });
@@ -1204,27 +1173,23 @@
             relative_source_path: item.relative_source_path,
             title: item.title || '',
             output_file: item.output_file || '',
-            output_folder: item.output_folder || '',
             overrides: {
                 title: Boolean(item.overrides && item.overrides.title),
                 output_file: Boolean(item.overrides && item.overrides.output_file),
-                output_folder: Boolean(item.overrides && item.overrides.output_folder),
+                overwrite: Boolean(state.batchSettings.overwrite),
             },
         }));
     }
 
-    function outputFolderValueForTarget(target) {
-        if (target === 'batch') {
-            return state.batchSettings.outputFolder || firstOutputRoot();
-        }
+    function syncItemOverwriteSettings() {
+        state.batchPreviewItems.forEach((item) => {
+            item.overrides = item.overrides || {};
+            item.overrides.overwrite = Boolean(state.batchSettings.overwrite);
+        });
+    }
 
-        if (String(target).startsWith('row:')) {
-            const index = Number(String(target).split(':')[1]);
-            const item = state.batchPreviewItems[index];
-            return (item && item.output_folder) || state.batchSettings.outputFolder || firstOutputRoot();
-        }
-
-        return firstOutputRoot();
+    function outputFolderValueForTarget() {
+        return state.batchSettings.outputFolder || firstOutputRoot();
     }
 
     function syncTemplateSelect(select, value) {
@@ -1242,6 +1207,15 @@
             }));
         });
         select.value = value || String(state.templates[0].id);
+    }
+
+    function syncProfileSelect(select, templateId, value) {
+        clear(select);
+        const template = state.templates.find((item) => String(item.id) === String(templateId)) || state.templates[0];
+        (template && template.profiles ? template.profiles : []).forEach((profile) => {
+            select.appendChild(createElement('option', { text: profile.name, attrs: { value: profile.id }, value: profile.id }));
+        });
+        select.value = value || template?.default_profile_id || select.options[0]?.value || '';
     }
 
     function formField(name) {

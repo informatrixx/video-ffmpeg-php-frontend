@@ -77,6 +77,13 @@ final class MediaAnalyzer
             if ($codecType === 'video' && (int) ($disposition['attached_pic'] ?? 0) !== 1) {
                 $width = (int) ($streamData['width'] ?? 0);
                 $height = (int) ($streamData['height'] ?? 0);
+                $videoBitrate = $this->resolveBitrate($streamData);
+                $videoSize = $this->resolveStreamSizeBytes($streamData);
+
+                if ($videoSize === null && $videoBitrate !== null) {
+                    $videoSize = $this->estimateStreamSizeBytes($videoBitrate, $streamData);
+                }
+
                 $videoStreams[] = [
                     'stream_index' => $streamIndex,
                     'codec' => [
@@ -89,6 +96,15 @@ final class MediaAnalyzer
                     'resolution_name' => $this->resolutionName($width),
                     'sample_aspect_ratio' => (string) (($streamData['sample_aspect_ratio'] ?? '') ?: '1:1'),
                     'display_aspect_ratio' => (string) (($streamData['display_aspect_ratio'] ?? '') ?: $this->displayAspectRatio($width, $height)),
+                    'bitrate' => [
+                        'bps' => $videoBitrate,
+                        'human' => $videoBitrate !== null ? round($videoBitrate / 1024, 0) . ' KB/s' : null,
+                        'human_short' => $videoBitrate !== null ? round($videoBitrate / 1024, 0) . 'K/s' : null,
+                    ],
+                    'size' => [
+                        'bytes' => $videoSize,
+                        'human' => $videoSize !== null ? $this->humanFilesize((int) $videoSize) : null,
+                    ],
                     'title' => isset($tags['title']) ? (string) $tags['title'] : null,
                     'disposition' => [
                         'default' => (bool) ($disposition['default'] ?? false),
@@ -102,7 +118,12 @@ final class MediaAnalyzer
                 $language = $this->normalizeLanguage((string) ($tags['language'] ?? 'unknown'));
                 $audioLanguages[$language] = (string) (($staticConfig['languages'][$language] ?? null) ?: strtoupper($language));
                 $channels = (int) ($streamData['channels'] ?? 2);
-                $bitrate = $this->resolveBitrate($streamData);
+                $audioBitrate = $this->resolveBitrate($streamData);
+                $audioSize = $this->resolveStreamSizeBytes($streamData);
+                if ($audioSize === null && $audioBitrate !== null) {
+                    $audioSize = $this->estimateStreamSizeBytes($audioBitrate, $streamData);
+                }
+
                 $audioStreams[] = [
                     'stream_index' => $streamIndex,
                     'codec' => [
@@ -121,9 +142,13 @@ final class MediaAnalyzer
                     ],
                     'sample_rate' => (int) ($streamData['sample_rate'] ?? 0),
                     'bitrate' => [
-                        'bps' => $bitrate,
-                        'human' => $bitrate !== null ? round($bitrate / 1024, 0) . ' KB/s' : null,
-                        'human_short' => $bitrate !== null ? round($bitrate / 1024, 0) . 'K/s' : null,
+                        'bps' => $audioBitrate,
+                        'human' => $audioBitrate !== null ? round($audioBitrate / 1024, 0) . ' KB/s' : null,
+                        'human_short' => $audioBitrate !== null ? round($audioBitrate / 1024, 0) . 'K/s' : null,
+                    ],
+                    'size' => [
+                        'bytes' => $audioSize,
+                        'human' => $audioSize !== null ? $this->humanFilesize((int) $audioSize) : null,
                     ],
                     'title' => isset($tags['title']) ? (string) $tags['title'] : null,
                     'disposition' => [
@@ -201,6 +226,29 @@ final class MediaAnalyzer
         }
 
         return null;
+    }
+
+    private function resolveStreamSizeBytes(array $streamData): ?int
+    {
+        foreach (['tags.NUMBER_OF_BYTES', 'tags.NUMBER_OF_BYTES-eng', 'tags.SIZE', 'tags.size'] as $candidate) {
+            $value = $this->nestedValue($streamData, $candidate);
+            if ($value !== null && is_numeric($value)) {
+                return (int) $value;
+            }
+        }
+
+        return null;
+    }
+
+    private function estimateStreamSizeBytes(int $bitrate, array $streamData): ?int
+    {
+        $durationSeconds = isset($streamData['duration']) ? (float) $streamData['duration'] : 0.0;
+        if ($durationSeconds <= 0) {
+            return null;
+        }
+
+        $bytes = (int) round(($bitrate * $durationSeconds) / 8);
+        return max(0, $bytes);
     }
 
     private function nestedValue(array $data, string $path): mixed
