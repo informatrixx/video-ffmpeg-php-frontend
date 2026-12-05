@@ -96,6 +96,7 @@ final class Database
                 template_id INTEGER,
                 template_version_id INTEGER,
                 status TEXT NOT NULL,
+                deletion_requested INTEGER NOT NULL DEFAULT 0,
                 summary_json TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -169,6 +170,7 @@ final class Database
         $this->ensureColumn($pdo, 'jobs', 'finished_at', 'TEXT');
         $this->ensureColumn($pdo, 'jobs', 'last_heartbeat_at', 'TEXT');
         $this->ensureColumn($pdo, 'batches', 'recursive', 'INTEGER NOT NULL DEFAULT 0');
+        $this->ensureColumn($pdo, 'batches', 'deletion_requested', 'INTEGER NOT NULL DEFAULT 0');
     }
 
     private function ensureColumn(PDO $pdo, string $tableName, string $columnName, string $definition): void

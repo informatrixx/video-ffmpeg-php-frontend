@@ -170,11 +170,13 @@ final class Repository
                 id, batch_id, type, source_path, output_folder, output_file, title, status, position,
                 template_id, template_version_id, analysis_json, compiled_plan_json, progress_json, result_json,
                 error_text, worker_pid, started_at, finished_at, last_heartbeat_at, created_at, updated_at
-            ) VALUES (
+            ) SELECT
                 :id, :batch_id, :type, :source_path, :output_folder, :output_file, :title, :status, :position,
                 :template_id, :template_version_id, :analysis_json, :compiled_plan_json, :progress_json, :result_json,
                 :error_text, :worker_pid, :started_at, :finished_at, :last_heartbeat_at, :created_at, :updated_at
-            )'
+             WHERE :batch_id IS NULL OR EXISTS (
+                 SELECT 1 FROM batches WHERE id = :batch_id AND deletion_requested = 0
+             )'
         );
 
         $statement->execute([
@@ -201,6 +203,10 @@ final class Repository
             'created_at' => $now,
             'updated_at' => $now,
         ]);
+
+        if ($statement->rowCount() !== 1) {
+            throw new \RuntimeException('Cannot add a job to a missing batch or a batch pending deletion');
+        }
 
         $this->appendEvent($jobId, 'status', [
             'status' => $payload['status'] ?? 'queued',
@@ -229,6 +235,9 @@ final class Repository
                 "SELECT id
                  FROM jobs
                  WHERE status IN ('queued', 'ready') AND worker_pid IS NULL AND owner_pid IS NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM batches WHERE id = jobs.batch_id AND deletion_requested = 1
+                   )
                  ORDER BY position ASC, created_at ASC
                  LIMIT 1"
             );
@@ -708,6 +717,27 @@ final class Repository
         array $jobPayloads
     ): array
     {
+        $this->pdo->beginTransaction();
+        try {
+            $batch = $this->insertBatch($label, $sourceFolder, $recursive, $outputFolder, $templateId, $templateVersionId, $jobPayloads);
+            $this->pdo->commit();
+            return $batch;
+        } catch (\Throwable $error) {
+            $this->pdo->rollBack();
+            throw $error;
+        }
+    }
+
+    private function insertBatch(
+        string $label,
+        string $sourceFolder,
+        bool $recursive,
+        string $outputFolder,
+        ?int $templateId,
+        ?int $templateVersionId,
+        array $jobPayloads
+    ): array
+    {
         $now = gmdate('c');
         $statement = $this->pdo->prepare(
             'INSERT INTO batches (
@@ -761,7 +791,7 @@ final class Repository
 
     public function listBatchSummaries(int $limit = 20, ?int $beforeId = null): array
     {
-        $sql = 'SELECT id, label, source_folder, recursive, output_folder, status, summary_json, created_at, updated_at
+        $sql = 'SELECT id, label, source_folder, recursive, output_folder, deletion_requested, status, summary_json, created_at, updated_at
                 FROM batches';
         $params = [];
 
@@ -787,7 +817,7 @@ final class Repository
     public function getBatchSummary(int $batchId): ?array
     {
         $statement = $this->pdo->prepare(
-            'SELECT id, label, source_folder, recursive, output_folder, status, summary_json, created_at, updated_at
+            'SELECT id, label, source_folder, recursive, output_folder, deletion_requested, status, summary_json, created_at, updated_at
              FROM batches
              WHERE id = :id'
         );
@@ -838,7 +868,7 @@ final class Repository
             'source_folder' => $batch['source_folder'],
             'recursive' => !empty($batch['recursive']),
             'output_folder' => $batch['output_folder'],
-            'status' => $aggregate['status'],
+            'status' => $batch['deletion_requested'] ? 'deleting' : $aggregate['status'],
             'summary' => $summary,
             'jobs' => $jobs,
             'created_at' => $batch['created_at'],
@@ -848,11 +878,20 @@ final class Repository
 
     public function deleteBatch(int $batchId): void
     {
-        $this->requestDeletion(fn () => $this->getBatch($batchId)['jobs'] ?? []);
+        $this->requestDeletion(fn () => $this->getBatch($batchId)['jobs'] ?? [], $batchId);
         $this->pdo->exec('BEGIN IMMEDIATE');
         try {
             $batch = $this->getBatch($batchId);
             if ($batch !== null) {
+                if ($batch['status'] !== 'deleting') {
+                    throw new \RuntimeException('Batch deletion was not requested');
+                }
+                foreach ($batch['jobs'] as $job) {
+                    $this->assertJobCanBeDeleted($job);
+                    if ($job['status'] !== 'deleting') {
+                        throw new \RuntimeException('Batch contains a job outside the deletion request: ' . $job['id']);
+                    }
+                }
                 foreach ($batch['jobs'] as $job) {
                     $this->discardJobOutputForDeletion($job);
                 }
@@ -882,7 +921,7 @@ final class Repository
         ]);
     }
 
-    private function requestDeletion(callable $loadJobs): void
+    private function requestDeletion(callable $loadJobs, ?int $batchId = null): void
     {
         // Commit the intent before touching files. A rollback cannot undo unlink().
         $this->pdo->exec('BEGIN IMMEDIATE');
@@ -890,6 +929,13 @@ final class Repository
             $jobs = $loadJobs();
             foreach ($jobs as $job) {
                 $this->assertJobCanBeDeleted($job);
+            }
+            if ($batchId !== null) {
+                $statement = $this->pdo->prepare('UPDATE batches SET deletion_requested = 1 WHERE id = :id AND deletion_requested = 0');
+                $statement->execute(['id' => $batchId]);
+                if ($statement->rowCount() === 1) {
+                    $this->appendRuntimeEvent('batch.updated', 'batch', (string) $batchId, $this->getBatchSummary($batchId));
+                }
             }
             foreach ($jobs as $job) {
                 if ($job['status'] !== 'deleting') {
@@ -1332,13 +1378,15 @@ final class Repository
 
     private function hydrateBatchSummaryRow(array $row): array
     {
+        // A legacy aggregate status alone cannot authorize resuming batch deletion.
+        $status = $row['status'] === 'deleting' ? 'queued' : $row['status'];
         return [
             'id' => (int) $row['id'],
             'label' => $row['label'],
             'source_folder' => $row['source_folder'],
             'recursive' => !empty($row['recursive']),
             'output_folder' => $row['output_folder'],
-            'status' => $row['status'],
+            'status' => !empty($row['deletion_requested']) ? 'deleting' : $status,
             'summary' => json_decode((string) ($row['summary_json'] ?? 'null'), true) ?? [],
             'created_at' => $row['created_at'],
             'updated_at' => $row['updated_at'],
@@ -1496,8 +1544,6 @@ final class Repository
         $status = 'queued';
         if ($jobCount === 0) {
             $status = 'queued';
-        } elseif (($counts['deleting'] ?? 0) > 0) {
-            $status = 'deleting';
         } elseif (($counts['running'] ?? 0) > 0) {
             $status = 'running';
         } elseif (($counts['cancel_requested'] ?? 0) > 0) {
@@ -1631,8 +1677,6 @@ final class Repository
         $status = 'queued';
         if ($jobCount === 0) {
             $status = 'queued';
-        } elseif (($counts['deleting'] ?? 0) > 0) {
-            $status = 'deleting';
         } elseif (($counts['running'] ?? 0) > 0) {
             $status = 'running';
         } elseif (($counts['cancel_requested'] ?? 0) > 0) {

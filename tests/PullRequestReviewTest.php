@@ -500,6 +500,76 @@ function testDeleteConflictedOutputs(Config $config, PathService $paths, string 
     }
 }
 
+function testBatchDeletionIsolation(Config $config, string $root): void
+{
+    $settings = $config->all();
+    $settings['Runtime']['DatabaseDsn'] = "sqlite:{$root}/batch-deletion.sqlite";
+    (new ReflectionProperty(Config::class, 'config'))->setValue($config, $settings);
+    $paths = new PathService($config);
+    $engine = new TemplateEngine($config);
+    $pdo = (new Database($config))->connection();
+    $observer = (new Database($config))->connection();
+    $repository = new Repository($pdo, $engine, $paths);
+    $other = new Repository($observer, $engine, $paths);
+    $payload = ['source_path' => "{$root}/source.mkv", 'output_folder' => $root, 'output_file' => 'target.mkv'];
+    $batch = $repository->createBatch('Isolation', $root, false, $root, null, null, [$payload, $payload]);
+    [$first, $second] = array_column($batch['jobs'], 'id');
+    $temporary = "{$root}/.quma.{$first}.123456789abc.mkv";
+    file_put_contents($temporary, 'completed encode');
+    $lock = fopen($temporary . '.lock', 'x+b');
+    check(flock($lock, LOCK_EX), 'Could not lock isolation fixture');
+    try {
+        $repository->updateJob($first, ['temporary_output_path' => $temporary]);
+        expectFailure(fn () => $repository->deleteJob($first), 'deletion pending');
+        check($other->getBatchSummary($batch['id'])['status'] === 'queued', 'Individual deletion looked like batch deletion');
+        check($other->acquireNextRunnableJob()['id'] === $second, 'Second job was not runnable');
+        check($other->getBatch($batch['id'])['status'] === 'running', 'Individual deletion hid a running job');
+        expectFailure(fn () => $repository->deleteBatch($batch['id']), 'Active jobs');
+        $other->performJobAction($second, 'cancel');
+        check($other->getJob($second)['status'] === 'cancel_requested', 'Active sibling lost its cancel action');
+    } finally {
+        fclose($lock);
+    }
+    $repository->deleteJob($first);
+    check($other->getJob($second)['status'] === 'cancel_requested', 'Resuming individual deletion removed the sibling');
+    $repository->markJobCancelled($second);
+
+    $paused = "{$root}/.quma.{$second}.123456789abc.mkv";
+    file_put_contents($paused, 'second encode');
+    $lock = fopen($paused . '.lock', 'x+b');
+    check(flock($lock, LOCK_EX), 'Could not lock batch fixture');
+    try {
+        $repository->updateJob($second, ['temporary_output_path' => $paused]);
+        expectFailure(fn () => $repository->deleteBatch($batch['id']), 'deletion pending');
+        check($other->getBatchSummary($batch['id'])['status'] === 'deleting', 'Explicit batch deletion was not persisted');
+        expectFailure(fn () => $other->createJob($payload + ['batch_id' => $batch['id']]), 'batch pending deletion');
+        check($other->acquireNextRunnableJob() === null, 'Worker claimed a job from a deleting batch');
+    } finally {
+        fclose($lock);
+    }
+    $repository->deleteBatch($batch['id']);
+    check($other->getBatch($batch['id']) === null && !file_exists($paused), 'Batch deletion could not resume');
+
+    $pdo->sqliteCreateFunction('assert_batch_hidden', static function () use ($other): int {
+        check($other->listBatches() === [], 'Batch became visible before all jobs were inserted');
+        return 1;
+    }, 0);
+    $pdo->exec('CREATE TEMP TRIGGER check_batch_visibility AFTER INSERT ON jobs BEGIN SELECT assert_batch_hidden(); END');
+    $created = $repository->createBatch('Atomic creation', $root, false, $root, null, null, [$payload, $payload]);
+    check(count($other->getBatch($created['id'])['jobs']) === 2, 'Committed batch lost a job');
+    $pdo->exec('DROP TRIGGER check_batch_visibility');
+
+    [$first, $second] = array_column($created['jobs'], 'id');
+    $pdo->exec(
+        "CREATE TEMP TRIGGER simulate_active_job AFTER UPDATE OF status ON jobs
+         WHEN NEW.id = " . $pdo->quote($second) . " AND NEW.status = 'deleting'
+         BEGIN UPDATE jobs SET status = 'running' WHERE id = " . $pdo->quote($first) . "; END"
+    );
+    expectFailure(fn () => $repository->deleteBatch($created['id']), 'Active jobs');
+    check($other->getJob($first)['status'] === 'running', 'Final deletion removed an active job');
+    check($other->getJob($second)['status'] === 'deleting', 'Final deletion removed a sibling despite an active job');
+}
+
 function testPausedOrphanRecovery(Config $config, string $root): void
 {
     $settings = $config->all();
@@ -652,6 +722,7 @@ try {
     testProgress();
     testCrashAfterPublication(clone $config, $root);
     testDeleteConflictedOutputs($config, $paths, $root);
+    testBatchDeletionIsolation(clone $config, $root);
     testPausedOrphanRecovery(clone $config, $root);
     testTemporaryOutputRecovery($config, $paths, $root);
     echo "PullRequestReviewTest passed\n";
