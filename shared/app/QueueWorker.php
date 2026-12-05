@@ -61,7 +61,8 @@ final class QueueWorker
         $this->installSignalHandlers();
         $recover = fn (array $job): bool => $this->runtime->paths()->discardTemporaryVideoOutput($job);
         $stopOrphan = fn (array $job): bool => $this->stopOrphanedProcess($job);
-        $this->repository->recoverInterruptedJobs($recover, $stopOrphan);
+        $recoverPublication = fn (array $job): ?array => $this->runtime->paths()->recoveredPublication($job);
+        $this->repository->recoverInterruptedJobs($recover, $stopOrphan, $recoverPublication);
         $nextRecoveryAt = time() + 5;
         $this->reportState('idle', ['message' => 'Worker booted']);
 
@@ -83,7 +84,7 @@ final class QueueWorker
             }
 
             if (time() >= $nextRecoveryAt) {
-                $this->repository->recoverInterruptedJobs($recover, $stopOrphan);
+                $this->repository->recoverInterruptedJobs($recover, $stopOrphan, $recoverPublication);
                 $nextRecoveryAt = time() + 5;
             }
 
@@ -843,11 +844,21 @@ final class QueueWorker
             return $result;
         }
 
+        $strategy = $this->resolveOutputConflictStrategy($activeCommand);
         $finalPath = $this->runtime->paths()->finalizeVideoOutput(
             $temporaryPath,
             $finalPath,
-            $this->resolveOutputConflictStrategy($activeCommand),
-            $activeCommand['input_paths'] ?? []
+            $strategy,
+            $activeCommand['input_paths'] ?? [],
+            function (string $target, array $identity) use ($temporaryPath, $strategy, $result): void {
+                $result['pending_publication'] = [
+                    'temporary_path' => $temporaryPath,
+                    'target' => $target,
+                    'identity' => $identity,
+                    'strategy' => $strategy,
+                ];
+                $this->repository->recordOutputPublication($this->activeJob['id'], $temporaryPath, $result);
+            }
         );
 
         $result['output_path'] = $finalPath;

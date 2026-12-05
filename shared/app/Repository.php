@@ -285,21 +285,35 @@ final class Repository
         return $job;
     }
 
-    public function recoverInterruptedJobs(callable $discardTemporaryOutput, ?callable $stopOrphan = null): void
+    public function recoverInterruptedJobs(
+        callable $discardTemporaryOutput,
+        ?callable $stopOrphan = null,
+        ?callable $recoverPublication = null
+    ): void
     {
         // Serialize recovery with claims and control actions from other processes.
         $this->pdo->exec('BEGIN IMMEDIATE');
         try {
-            $this->recoverInterruptedJobsLocked($discardTemporaryOutput, $stopOrphan);
+            $publishedJobs = $this->recoverInterruptedJobsLocked($discardTemporaryOutput, $stopOrphan, $recoverPublication);
             $this->pdo->exec('COMMIT');
         } catch (\Throwable $error) {
             $this->pdo->exec('ROLLBACK');
             throw $error;
         }
+        foreach ($publishedJobs as $job) {
+            if ($discardTemporaryOutput($job)) {
+                $this->clearTemporaryOutput($job['id'], $job['temporary_output_path']);
+            }
+        }
     }
 
-    private function recoverInterruptedJobsLocked(callable $discardTemporaryOutput, ?callable $stopOrphan): void
+    private function recoverInterruptedJobsLocked(
+        callable $discardTemporaryOutput,
+        ?callable $stopOrphan,
+        ?callable $recoverPublication
+    ): array
     {
+        $publishedJobs = [];
         $statement = $this->pdo->query(
             "SELECT * FROM jobs
              WHERE status IN ('running', 'cancel_requested')
@@ -322,6 +336,13 @@ final class Repository
             }
             $pid = (int) ($row['worker_pid'] ?? 0);
             if ($pid !== $ownerPid && $stopOrphan !== null && !$stopOrphan($job)) {
+                continue;
+            }
+            $publishedResult = $recoverPublication !== null ? $recoverPublication($job) : null;
+            if ($publishedResult !== null) {
+                // Keep the attempt file until COMMIT so recovery can be retried after another crash.
+                $this->markJobCompleted($job['id'], $publishedResult);
+                $publishedJobs[] = $job;
                 continue;
             }
             if (!$discardTemporaryOutput($job)) {
@@ -351,6 +372,7 @@ final class Repository
                 'last_heartbeat_at' => gmdate('c'),
             ]);
         }
+        return $publishedJobs;
     }
 
     public function clearTemporaryOutput(string $jobId, string $path): void
@@ -359,6 +381,21 @@ final class Repository
             'UPDATE jobs SET temporary_output_path = NULL WHERE id = :id AND temporary_output_path = :path'
         );
         $statement->execute(['id' => $jobId, 'path' => $path]);
+    }
+
+    public function recordOutputPublication(string $jobId, string $temporaryPath, array $result): void
+    {
+        $statement = $this->pdo->prepare(
+            'UPDATE jobs SET result_json = :result WHERE id = :id AND temporary_output_path = :path'
+        );
+        $statement->execute([
+            'id' => $jobId,
+            'path' => $temporaryPath,
+            'result' => json_encode($result, JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE),
+        ]);
+        if ($statement->rowCount() !== 1) {
+            throw new \RuntimeException('Output attempt changed before publication');
+        }
     }
 
     public function updateJobStatus(string $jobId, string $status, ?string $message = null, array $extraFields = []): array

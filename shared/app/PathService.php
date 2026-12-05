@@ -316,17 +316,27 @@ final class PathService
         }
     }
 
-    public function finalizeVideoOutput(string $temporaryPath, string $finalPath, string $strategy, array $inputPaths): string
+    public function finalizeVideoOutput(
+        string $temporaryPath,
+        string $finalPath,
+        string $strategy,
+        array $inputPaths,
+        ?callable $recordPublication = null
+    ): string
     {
         clearstatcache(true);
+        $identity = $this->outputFileIdentity($temporaryPath);
         if (dirname($temporaryPath) !== dirname($finalPath) || $temporaryPath === $finalPath
-            || is_link($temporaryPath) || !is_file($temporaryPath)
+            || $identity === null
         ) {
             throw new \RuntimeException("Invalid temporary output file: {$temporaryPath}");
         }
 
         if ($strategy === 'overwrite') {
             $this->assertOutputIsNotInput($finalPath, $inputPaths);
+            if ($recordPublication !== null) {
+                $recordPublication($finalPath, $identity);
+            }
             if (!@rename($temporaryPath, $finalPath)) {
                 throw new \RuntimeException("Failed to replace output file: {$finalPath}");
             }
@@ -336,9 +346,15 @@ final class PathService
         foreach ($this->outputNames(basename($finalPath), $strategy) as $fileName) {
             $candidate = dirname($finalPath) . '/' . $fileName;
             $this->assertOutputIsNotInput($candidate, $inputPaths);
+            if ($recordPublication !== null) {
+                $recordPublication($candidate, $identity);
+            }
             // link() publishes the completed file only if the destination is free.
             if (@link($temporaryPath, $candidate)) {
-                @unlink($temporaryPath);
+                // The worker retains this link until the completed status is committed.
+                if ($recordPublication === null) {
+                    @unlink($temporaryPath);
+                }
                 return $candidate;
             }
             clearstatcache(true, $candidate);
@@ -351,6 +367,51 @@ final class PathService
             throw new \RuntimeException("Final output file already exists: {$finalPath}");
         }
         throw new \RuntimeException("Unable to resolve unique output file name for {$finalPath}");
+    }
+
+    public function outputFileIdentity(string $path): ?array
+    {
+        clearstatcache(true, $path);
+        $stat = @lstat($path);
+        if ($stat === false || ($stat['mode'] & 0170000) !== 0100000) {
+            return null;
+        }
+
+        return [
+            'dev' => $stat['dev'],
+            'ino' => $stat['ino'],
+            'size' => $stat['size'],
+            'mtime' => $stat['mtime'],
+        ];
+    }
+
+    public function recoveredPublication(array $job): ?array
+    {
+        $result = $job['result'] ?? [];
+        $publication = $result['pending_publication'] ?? null;
+        $temporaryPath = $job['temporary_output_path'] ?? null;
+        if ($publication === null || $temporaryPath === null || $temporaryPath !== $publication['temporary_path']) {
+            return null;
+        }
+
+        $target = $publication['target'];
+        if (dirname($target) !== dirname($temporaryPath) || $target === $temporaryPath
+            || $this->outputFileIdentity($target) !== $publication['identity']
+        ) {
+            return null;
+        }
+
+        $temporaryIdentity = $this->outputFileIdentity($temporaryPath);
+        $published = $publication['strategy'] === 'overwrite'
+            ? $temporaryIdentity === null && !is_link($temporaryPath) && !file_exists($temporaryPath)
+            : $temporaryIdentity === $publication['identity'];
+        if (!$published) {
+            return null;
+        }
+
+        unset($result['pending_publication']);
+        $result['output_path'] = $result['final_output_path'] = $target;
+        return $result;
     }
 
     private function outputNames(string $fileName, string $strategy): \Generator

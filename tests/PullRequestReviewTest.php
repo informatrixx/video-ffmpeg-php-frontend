@@ -281,6 +281,107 @@ function waitForReviewTest(callable $condition, string $message, float $seconds 
     throw new RuntimeException($message);
 }
 
+function testCrashAfterPublication(Config $config, string $root): void
+{
+    $settings = $config->all();
+    $settings['Runtime']['DatabaseDsn'] = "sqlite:{$root}/publication.sqlite";
+    $settings['Runtime']['WorkerFeedbackFile'] = "{$root}/publication-feedback.jsonl";
+    (new ReflectionProperty(Config::class, 'config'))->setValue($config, $settings);
+    $runtimeWithConfig = static function () use ($config): App\Runtime {
+        $runtime = App\Runtime::boot();
+        (new ReflectionProperty(App\Runtime::class, 'config'))->setValue($runtime, $config);
+        return $runtime;
+    };
+
+    foreach (['move', 'error', 'overwrite', 'foreign'] as $case) {
+        $repository = $runtimeWithConfig()->repository();
+        $folder = "{$root}/publication-{$case}";
+        mkdir($folder);
+        $source = "{$folder}/source.mkv";
+        $target = "{$folder}/encoded.mkv";
+        file_put_contents($source, 'source');
+        $job = $repository->createJob([
+            'source_path' => $source,
+            'output_folder' => $folder,
+            'output_file' => basename($target),
+            'compiled_plan' => ['options' => []],
+        ]);
+        $id = $job['id'];
+        $temporary = "{$folder}/.quma.{$id}.123456789abc.mkv";
+        file_put_contents($temporary, 'completed encode');
+        touch($temporary . '.lock');
+        if ($case !== 'error') {
+            file_put_contents($target, 'existing file');
+        }
+
+        $pid = pcntl_fork();
+        check($pid !== -1, 'Unable to fork publisher');
+        if ($pid === 0) {
+            try {
+                $runtime = $runtimeWithConfig();
+                $repo = $runtime->repository();
+                $repo->acquireNextRunnableJob(getmypid());
+                $activeJob = $repo->updateJob($id, ['temporary_output_path' => $temporary]);
+                if ($case === 'foreign') {
+                    $repo->recordOutputPublication($id, $temporary, ['pending_publication' => [
+                        'temporary_path' => $temporary,
+                        'target' => $target,
+                        'identity' => $runtime->paths()->outputFileIdentity($temporary),
+                        'strategy' => 'error',
+                    ]]);
+                } else {
+                    $worker = new QueueWorker($runtime);
+                    (new ReflectionProperty(QueueWorker::class, 'activeJob'))->setValue($worker, $activeJob);
+                    (new ReflectionProperty(QueueWorker::class, 'activeCommand'))->setValue($worker, [
+                        'temporary_output_path' => $temporary,
+                        'final_output_path' => $target,
+                        'output_file_exists_strategy' => $case,
+                        'input_paths' => [$source],
+                    ]);
+                    (new ReflectionMethod(QueueWorker::class, 'finalizeCompletedVideoOutput'))->invoke($worker, [
+                        'exit_code' => 0,
+                        'temporary_output_path' => $temporary,
+                    ]);
+                    // Interrupt the real publication path before markJobCompleted().
+                }
+                posix_kill(getmypid(), SIGKILL);
+                exit(1);
+            } catch (Throwable $error) {
+                fwrite(STDERR, $error->getMessage() . PHP_EOL);
+                exit(1);
+            }
+        }
+        pcntl_waitpid($pid, $status);
+        check(pcntl_wifsignaled($status) && pcntl_wtermsig($status) === SIGKILL, 'Publisher did not reach crash point');
+        check($repository->getJob($id)['status'] === 'running', 'Job completed before the simulated crash');
+
+        $restarted = $runtimeWithConfig();
+        if ($case === 'foreign') {
+            $restarted->repository()->recoverInterruptedJobs(
+                $restarted->paths()->discardTemporaryVideoOutput(...),
+                null,
+                $restarted->paths()->recoveredPublication(...)
+            );
+            check($repository->getJob($id)['status'] === 'queued', 'Recovery mistook a foreign file for the output');
+            check(file_get_contents($target) === 'existing file', 'Recovery touched a foreign file');
+            $repository->markJobCancelled($id);
+            continue;
+        }
+
+        (new QueueWorker($restarted))->run(true);
+        $actualTarget = $case === 'move' ? "{$folder}/encoded-001.mkv" : $target;
+        $completed = $repository->getJob($id);
+        check($completed['status'] === 'completed', "Published {$case} job was not recovered");
+        check($completed['output_file'] === basename($actualTarget) && $completed['result']['output_path'] === $actualTarget, 'Recovered the wrong name');
+        check(file_get_contents($actualTarget) === 'completed encode', 'Recovered result differs from the published file');
+        check($completed['temporary_output_path'] === null && glob("{$folder}/.quma.*") === [], 'Recovery left temporary files behind');
+        check(count(glob("{$folder}/encoded*.mkv")) === ($case === 'move' ? 2 : 1), 'Recovery duplicated the published output');
+        if ($case === 'move') {
+            check(file_get_contents($target) === 'existing file', 'Move replaced the preexisting output');
+        }
+    }
+}
+
 function testPausedOrphanRecovery(Config $config, string $root): void
 {
     $settings = $config->all();
@@ -411,6 +512,7 @@ try {
     testOutputFinalization($paths, $config, $root);
     testTemplatesAndBatches($config, $paths, $root);
     testProgress();
+    testCrashAfterPublication(clone $config, $root);
     testPausedOrphanRecovery(clone $config, $root);
     testTemporaryOutputRecovery($config, $paths, $root);
     echo "PullRequestReviewTest passed\n";
