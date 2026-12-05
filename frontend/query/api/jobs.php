@@ -34,7 +34,7 @@ try {
     $plan = $runtime->templateEngine()->compile(
         $analysis,
         $selection['version']['schema'],
-        isset($payload['variant']) ? (string) $payload['variant'] : null,
+        isset($payload['profile_id']) ? (string) $payload['profile_id'] : (isset($payload['variant']) ? (string) $payload['variant'] : null),
         array_merge(
             $payload['overrides'] ?? [],
             ['output_folder' => $outputFolder]

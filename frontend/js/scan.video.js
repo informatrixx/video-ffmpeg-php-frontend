@@ -441,11 +441,24 @@ function autoTitle(aObject, aTopic)
 						aReplacement = aNamingIndex;
 						break;
 					case 'TITLE':
+						const aStreamIndexNumber = Number(aStreamIndex);
 						for(let j = 0; j < gScanFileResult[aFileIndex]['streams'][aTopic].length; j++)
-							if(gScanFileResult[aFileIndex]['streams'][aTopic][j]['streamIndex'] == aStreamIndex)
+							if(Number(gScanFileResult[aFileIndex]['streams'][aTopic][j]['streamIndex']) == aStreamIndexNumber)
 							{
-								if(gScanFileResult[aFileIndex]['streams'][aTopic][j]['title'] != null)
-									aReplacement = '"' + gScanFileResult[aFileIndex]['streams'][aTopic][j]['title'] + '"';
+								const aStream = gScanFileResult[aFileIndex]['streams'][aTopic][j];
+								if (aTopic === 'audio' && isAudioCopyMode(aIndex)) {
+									const aCopyTitle = buildAudioCopyMetadataTitle(aStream);
+									if (aCopyTitle !== '') {
+										aReplacement = '"' + aCopyTitle + '"';
+									}
+									else if (aStream['title'] != null) {
+										aReplacement = '"' + aStream['title'] + '"';
+									}
+								}
+								else if(aStream['title'] != null)
+								{
+									aReplacement = '"' + aStream['title'] + '"';
+								}
 								break;
 							}
 						break;
@@ -524,6 +537,40 @@ function autoTitleAll()
 	for(let i = 0; i < document.getElementsByTagName('button').length; i++)
 		if(typeof document.getElementsByTagName('button')[i].dataset.autotitle !== 'undefined')
 			autoTitle(document.getElementsByTagName('button')[i], document.getElementsByTagName('button')[i].dataset.autotitle);
+}
+
+function isAudioCopyMode(aIndex)
+{
+	const aCodecInputs = document.getElementsByName('c[' + aIndex + ']');
+	if (aCodecInputs.length === 0) {
+		return false;
+	}
+
+	return aCodecInputs[0].value === 'copy';
+}
+
+function buildAudioCopyMetadataTitle(aStream)
+{
+	if (aStream == null) {
+		return '';
+	}
+
+	if (aStream['title'] != null && String(aStream['title']).trim() !== '') {
+		return String(aStream['title']).trim();
+	}
+
+	const aLanguage = String(aStream['language'] && aStream['language']['human'] ? aStream['language']['human'] : '').trim();
+	const aChannels = String(aStream['channels'] && aStream['channels']['layout'] ? aStream['channels']['layout'] : '').trim();
+
+	if (aLanguage === '') {
+		return aChannels;
+	}
+
+	if (aChannels === '') {
+		return aLanguage;
+	}
+
+	return aLanguage + ' (' + aChannels + ')';
 }
 
 function reloadPreset(aObject)

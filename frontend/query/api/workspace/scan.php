@@ -31,7 +31,7 @@ try {
             is_array($payload['joined_sources'] ?? null) ? $payload['joined_sources'] : [],
             isset($payload['template_id']) ? (int) $payload['template_id'] : null,
             isset($payload['template_version_id']) ? (int) $payload['template_version_id'] : null,
-            isset($payload['variant']) ? trim((string) $payload['variant']) : null,
+            isset($payload['profile_id']) ? trim((string) $payload['profile_id']) : (isset($payload['variant']) ? trim((string) $payload['variant']) : null),
             isset($payload['output_folder']) ? (string) $payload['output_folder'] : null
         ),
     };

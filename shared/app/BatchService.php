@@ -32,6 +32,7 @@ final class BatchService
         string $outputFolder,
         array $selection,
         ?string $variant,
+        bool $overwrite = false,
         array $items = []
     ): array {
         $sourceFolder = $this->paths->assertInputFolder($sourceFolder);
@@ -46,8 +47,30 @@ final class BatchService
                 $outputFolder,
                 $selection,
                 $variant,
+                $overwrite,
                 $item
             );
+        }
+
+        $targetIndexes = [];
+        foreach ($previewItems as $index => $item) {
+            if ($item['enabled'] && $item['compiled_plan'] !== null) {
+                $targetIndexes[$item['resolved_names']['output_path']][] = $index;
+            }
+        }
+        foreach ($targetIndexes as $targetPath => $indexes) {
+            if (count($indexes) < 2) {
+                continue;
+            }
+            $message = $this->validationMessage(
+                'error',
+                'batch_output_path_duplicate',
+                'Mehrere aktive Batch-Eintraege verwenden dieselbe Zieldatei: ' . basename($targetPath)
+            );
+            foreach ($indexes as $index) {
+                $previewItems[$index]['validation_messages'][] = $message;
+                $previewItems[$index]['compiled_plan']['validation_messages'][] = $message;
+            }
         }
 
         return [
@@ -65,29 +88,32 @@ final class BatchService
         string $outputFolder,
         array $selection,
         ?string $variant,
+        bool $overwrite = false,
         array $items = []
     ): array {
-        $preview = $this->preview($sourceFolder, $recursive, $outputFolder, $selection, $variant, $items);
-        $jobPayloads = [];
-
-        foreach ($preview['items'] as $item) {
-            if (!$item['enabled']) {
-                continue;
-            }
-
+        $preview = $this->preview($sourceFolder, $recursive, $outputFolder, $selection, $variant, $overwrite, $items);
+        $enabledItems = array_filter($preview['items'], static fn (array $item): bool => $item['enabled']);
+        if ($enabledItems === []) {
+            throw new \RuntimeException('No valid batch candidates found');
+        }
+        foreach ($enabledItems as $item) {
             if ($this->hasValidationLevel($item['validation_messages'], 'error')) {
                 throw new \RuntimeException('Mindestens ein aktiver Batch-Eintrag enthaelt noch Fehler.');
             }
+        }
 
-            $itemOutputFolder = $this->paths->ensureWritableOutputFolder((string) $item['output_folder']);
-            $this->workspace->rememberOutputFolder($itemOutputFolder);
+        $jobPayloads = [];
+        $batchOutputFolder = $this->paths->ensureWritableOutputFolder((string) $preview['output_folder']);
+        $this->workspace->rememberOutputFolder($batchOutputFolder);
+
+        foreach ($enabledItems as $item) {
             $plan = $item['compiled_plan'];
-            $plan['job']['output_folder'] = $itemOutputFolder;
+            $plan['job']['output_folder'] = $batchOutputFolder;
 
             $jobPayloads[] = [
                 'type' => $item['analysis_full']['type'] ?? 'video',
                 'source_path' => $item['source_path'],
-                'output_folder' => $itemOutputFolder,
+                'output_folder' => $batchOutputFolder,
                 'output_file' => $plan['job']['output_file'],
                 'title' => $plan['job']['title'],
                 'status' => 'queued',
@@ -97,12 +123,6 @@ final class BatchService
                 'compiled_plan' => $plan,
             ];
         }
-
-        if ($jobPayloads === []) {
-            throw new \RuntimeException('No valid batch candidates found');
-        }
-
-        $this->workspace->rememberOutputFolder($preview['output_folder']);
 
         return $this->repository->createBatch(
             $label,
@@ -154,8 +174,10 @@ final class BatchService
         $normalizedOverrides = [
             'title' => $this->toBool($overrides['title'] ?? false),
             'output_file' => $this->toBool($overrides['output_file'] ?? false),
-            'output_folder' => $this->toBool($overrides['output_folder'] ?? false),
         ];
+        if (array_key_exists('overwrite', $overrides)) {
+            $normalizedOverrides['overwrite'] = $this->toBool($overrides['overwrite']);
+        }
 
         return [
             'enabled' => !array_key_exists('enabled', $item) || $this->toBool($item['enabled']),
@@ -164,7 +186,6 @@ final class BatchService
             'recursive' => $recursive,
             'title' => trim((string) ($item['title'] ?? '')),
             'output_file' => trim((string) ($item['output_file'] ?? '')),
-            'output_folder' => trim((string) ($item['output_folder'] ?? '')),
             'overrides' => $normalizedOverrides,
         ];
     }
@@ -175,17 +196,12 @@ final class BatchService
         string $outputFolder,
         array $selection,
         ?string $variant,
+        bool $overwrite,
         array $item
     ): array {
         try {
-            $defaultOutputFolder = $this->defaultOutputFolder(
-                $outputFolder,
-                $item['relative_source_path'],
-                $recursive
-            );
-            $effectiveOutputFolder = $item['overrides']['output_folder'] && $item['output_folder'] !== ''
-                ? $this->paths->assertOutputFolderPath($item['output_folder'])
-                : $defaultOutputFolder;
+            $defaultOutputFolder = $this->paths->assertOutputFolderPath($outputFolder);
+            $effectiveOutputFolder = $defaultOutputFolder;
 
             if (($this->paths->guessType($item['source_path']) ?? '') !== 'video') {
                 throw new \RuntimeException('Nur Video-Dateien koennen als Batch vorbereitet werden');
@@ -201,6 +217,12 @@ final class BatchService
             );
             $analysis = $workspace['analysis'];
             $plan = $workspace['plan'];
+            $itemOverrides = is_array($item['overrides'] ?? null) ? $item['overrides'] : [];
+            $plan['options'] = is_array($plan['options'] ?? null) ? $plan['options'] : [];
+            $plan['options']['overwrite'] = array_key_exists('overwrite', $itemOverrides)
+                ? (bool) $itemOverrides['overwrite']
+                : (bool) $overwrite;
+            $plan['options']['overwrite_output'] = $plan['options']['overwrite'];
             if ($item['overrides']['title']) {
                 $plan['job']['title'] = $item['title'];
             }
@@ -241,9 +263,7 @@ final class BatchService
                 'compiled_plan' => $plan,
             ];
         } catch (\Throwable $throwable) {
-            $fallbackOutputFolder = trim((string) ($item['output_folder'] ?? '')) !== ''
-                ? (string) $item['output_folder']
-                : $outputFolder;
+            $fallbackOutputFolder = $outputFolder;
             return [
                 'enabled' => $item['enabled'],
                 'source_path' => $item['source_path'],
@@ -334,10 +354,41 @@ final class BatchService
         }
 
         if ($resolved['output_path'] !== '' && file_exists($resolved['output_path'])) {
-            $messages[] = $this->validationMessage('warning', 'output_exists', 'Die Zieldatei existiert bereits. Die Runtime wird die konfigurierten Konfliktregeln anwenden.');
+            $strategy = $this->resolveOutputConflictStrategy($plan);
+            $messages[] = match ($strategy) {
+                'overwrite' => $this->validationMessage('warning', 'output_exists_overwrite', 'Die Zieldatei existiert bereits und wird ueberschrieben.'),
+                'error' => $this->validationMessage('error', 'output_exists_error', 'Die Zieldatei existiert bereits und der Job wird so fehlschlagen.'),
+                default => $this->validationMessage('warning', 'output_exists_move', 'Die Zieldatei existiert bereits. Die Runtime wird einen neuen Dateinamen vergeben.'),
+            };
         }
 
         return $this->dedupeMessages($messages);
+    }
+
+    private function resolveOutputConflictStrategy(array $plan): string
+    {
+        $options = is_array($plan['options'] ?? null) ? $plan['options'] : [];
+        $override = $options['overwrite_output'] ?? $options['overwrite'] ?? null;
+
+        if (is_bool($override)) {
+            return $override ? 'overwrite' : 'move';
+        }
+
+        if (is_string($override)) {
+            $normalized = strtolower(trim($override));
+            if (in_array($normalized, ['1', 'true', 'yes', 'on'], true)) {
+                return 'overwrite';
+            }
+            if (in_array($normalized, ['0', 'false', 'no', 'off'], true)) {
+                return 'move';
+            }
+        }
+
+        if (is_numeric($override)) {
+            return (int) $override !== 0 ? 'overwrite' : 'move';
+        }
+
+        return 'move';
     }
 
     private function enabledOutputs(array $outputs): int
@@ -384,20 +435,6 @@ final class BatchService
         }
 
         return $unique;
-    }
-
-    private function defaultOutputFolder(string $outputFolder, string $relativeSourcePath, bool $recursive): string
-    {
-        if (!$recursive) {
-            return $outputFolder;
-        }
-
-        $relativeDirectory = dirname($relativeSourcePath);
-        if ($relativeDirectory === '' || $relativeDirectory === '.' || $relativeDirectory === '/') {
-            return $outputFolder;
-        }
-
-        return $this->paths->assertOutputFolderPath(rtrim($outputFolder, '/') . '/' . trim($relativeDirectory, '/'));
     }
 
     private function relativeSourcePath(string $sourceFolder, string $sourcePath): string

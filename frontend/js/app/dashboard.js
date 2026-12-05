@@ -1,4 +1,17 @@
 (function () {
+    const VIDEO_RESIZE_PRESETS = [
+        { value: '0', label: '0 (Original)' },
+        { value: '480', label: '480p' },
+        { value: '720', label: '720p' },
+        { value: '1080', label: '1080p' },
+        { value: '1440', label: '1440p' },
+        { value: '2160', label: '2160p / 4K' },
+        { value: '4k', label: '4K (Alias)' },
+        { value: '1920x1080', label: '1920x1080' },
+        { value: '1280x720', label: '1280x720' },
+        { value: 'auto', label: 'auto' },
+    ];
+
     const state = {
         csrfToken: null,
         authConfigured: false,
@@ -669,14 +682,10 @@
         const wrapper = createElement('div', { className: 'workspace-stack' });
 
         const planCard = createElement('section', { className: 'workspace-card' });
-        planCard.appendChild(createSectionHeading('Plan', 'Template, Variante und globale Jobdaten.'));
+        planCard.appendChild(createSectionHeading('Plan', 'Template, Profil und globale Jobdaten.'));
         const planGrid = createElement('div', { className: 'workspace-form-grid' });
         planGrid.appendChild(buildLabeledField('Template', buildTemplateSelect(state.workspaceDraft.templateId)));
-        planGrid.appendChild(buildLabeledField('Variante', createElement('input', {
-            attrs: { type: 'text', list: 'workspaceVariants', placeholder: 'high / low / series1' },
-            dataset: { workspaceControl: 'variant' },
-            value: state.workspaceDraft.variant || '',
-        })));
+        planGrid.appendChild(buildLabeledField('Profil', buildProfileSelect(state.workspaceDraft.templateId, state.workspaceDraft.variant)));
         planGrid.appendChild(buildLabeledField('Template-Version', createElement('div', {
             className: 'readonly-value',
             text: `${templateInfo.name || 'Template'} · v${templateInfo.version || '?'}`,
@@ -692,8 +701,8 @@
             dataset: { jobField: 'output_file' },
             value: plan.job.output_file || '',
         })));
+        planGrid.appendChild(buildLabeledField('Überschreiben', createCheckboxField('overwrite', 'Bestehende Dateien überschreiben', Boolean(plan.options && plan.options.overwrite))));
         planCard.appendChild(planGrid);
-        planCard.appendChild(buildVariantDatalist(options.templates && options.templates.variants ? Object.keys(options.templates.variants) : []));
         wrapper.appendChild(planCard);
         wrapper.appendChild(renderPlanPreviewCard(plan, 'video'));
 
@@ -924,16 +933,39 @@
 
         const streamList = createElement('div', { className: 'stream-list' });
         (analysis.streams.video || []).forEach((stream) => {
-            streamList.appendChild(renderStreamRow('Video', `${stream.stream_index}`, `${stream.codec.name_uc} · ${stream.width}x${stream.height} · ${stream.display_aspect_ratio}`));
+            const base = [stream?.codec?.name_uc, stream?.width ? `${stream.width}x${stream.height}` : '', stream?.display_aspect_ratio]
+                .filter(Boolean)
+                .join(' · ');
+            streamList.appendChild(renderStreamRow('Video', `${stream.stream_index}`, formatStreamDetails(stream, appendStreamTitle(base, stream))));
         });
         (analysis.streams.audio || []).forEach((stream) => {
-            streamList.appendChild(renderStreamRow('Audio', `${stream.stream_index}`, `${stream.language.human} · ${stream.codec.name_uc} · ${stream.channels.layout}`));
+            const base = [stream?.language?.human, stream?.codec?.name_uc, stream?.channels?.layout]
+                .filter(Boolean)
+                .join(' · ');
+            streamList.appendChild(renderStreamRow('Audio', `${stream.stream_index}`, formatStreamDetails(stream, appendStreamTitle(base, stream))));
         });
         (analysis.streams.subtitle || []).forEach((stream) => {
-            streamList.appendChild(renderStreamRow('Subtitle', `${stream.stream_index}`, `${stream.language.human} · ${stream.codec.name_uc}`));
+            const base = [stream?.language?.human, stream?.codec?.name_uc].filter(Boolean).join(' · ');
+            streamList.appendChild(renderStreamRow('Subtitle', `${stream.stream_index}`, appendStreamTitle(base, stream)));
         });
         block.appendChild(streamList);
         return block;
+    }
+
+    function appendStreamTitle(text, stream) {
+        const title = streamTitleFromScan(stream);
+        if (title === '') {
+            return text;
+        }
+        if (text === '') {
+            return title;
+        }
+        return `${text} · ${title}`;
+    }
+
+    function streamTitleFromScan(stream) {
+        const title = String((stream && stream.title) || '').trim();
+        return title;
     }
 
     function renderTabbedOutputs(scope, outputs, renderPanel, emptyMessage) {
@@ -996,21 +1028,22 @@
             createElement('span', { text: output.label || output.source_path || 'Video' }),
         ]));
         card.appendChild(header);
+        const videoSourceTitle = renderSourceStreamTitleLine(output);
+        if (videoSourceTitle !== null) {
+            card.appendChild(videoSourceTitle);
+        }
 
         const grid = createElement('div', { className: 'workspace-form-grid' });
         grid.appendChild(buildLabeledField('Codec', createSelect(output.output_id, 'codec', codecOptions, output.codec)));
         grid.appendChild(buildLabeledField('Mode', createSelect(output.output_id, 'mode', modeConfig, output.mode, 'name')));
-        grid.appendChild(buildLabeledField('Wert', createElement('input', {
-            attrs: { type: 'number', step: '0.1' },
-            dataset: { outputId: output.output_id, outputField: 'mode_value' },
-            value: output.mode_value ?? '',
-        })));
+        grid.appendChild(buildLabeledField('Wert', buildModeValueInput(output, modeConfig)));
         grid.appendChild(buildLabeledField('Preset', createSelect(output.output_id, 'preset', ((codecOptions[output.codec] || {}).settings || {}).preset || {}, output.preset)));
-        grid.appendChild(buildLabeledField('Resize', createElement('input', {
-            attrs: { type: 'text', placeholder: '0 / 720 / 1080 / 1920x1080' },
-            dataset: { outputId: output.output_id, outputField: 'resize' },
-            value: output.resize ?? '',
-        })));
+        grid.appendChild(buildLabeledField('Resize', createSelect(
+            output.output_id,
+            'resize',
+            buildVideoResizeOptions(output.resize || '0'),
+            output.resize || '0'
+        )));
         grid.appendChild(buildLabeledField('Crop', createElement('input', {
             attrs: { type: 'text', placeholder: 'auto oder 1920:800:0:140' },
             dataset: { outputId: output.output_id, outputField: 'crop' },
@@ -1075,10 +1108,59 @@
         return card;
     }
 
+    function buildModeValueInput(output, modeConfig) {
+        const currentMode = String(output.mode || 'crf');
+        const config = modeConfig[currentMode] || {};
+        const min = config.min ?? 0;
+        const max = config.max ?? '';
+
+        const attrs = {
+            type: 'number',
+            step: '1',
+        };
+
+        if (min !== '') {
+            attrs.min = String(min);
+        }
+        if (max !== '') {
+            attrs.max = String(max);
+        }
+
+        return createElement('input', {
+            attrs,
+            dataset: { outputId: output.output_id, outputField: 'mode_value' },
+            value: output.mode_value ?? '',
+        });
+    }
+
+    function buildVideoResizeOptions(selectedValue) {
+        const selected = String(selectedValue ?? '').trim();
+        const known = new Map();
+        const result = [];
+
+        VIDEO_RESIZE_PRESETS.forEach((preset) => {
+            const value = String(preset.value);
+            if (!known.has(value)) {
+                known.set(value, String(preset.label || value));
+                result.push({ value, label: String(preset.label || value) });
+            }
+        });
+
+        if (selected !== '' && !known.has(selected)) {
+            result.push({ value: selected, label: selected });
+            known.set(selected, selected);
+        }
+
+        return result.reduce((carry, item) => {
+            carry[item.value] = item.label;
+            return carry;
+        }, {});
+    }
+
     function renderAudioOutput(output, audioOptions) {
         const codec = output.codec || 'copy';
         const codecConfig = (audioOptions.codecs || {})[codec] || {};
-        const profileOptions = codecConfig.profile || {};
+        const profileOptions = codecConfig.profiles || codecConfig.profile || {};
         const isCopy = codec === 'copy' || output.action === 'copy';
         const card = createElement('article', { className: 'output-card' });
         const header = createElement('div', { className: 'output-card-head' });
@@ -1105,6 +1187,10 @@
         }));
         header.appendChild(actions);
         card.appendChild(header);
+        const audioSourceTitle = renderSourceStreamTitleLine(output);
+        if (audioSourceTitle !== null) {
+            card.appendChild(audioSourceTitle);
+        }
 
         const grid = createElement('div', { className: 'workspace-form-grid' });
         grid.appendChild(buildLabeledField('Codec', createSelect(output.output_id, 'codec', audioOptions.codecs || {}, codec)));
@@ -1145,6 +1231,10 @@
             createElement('span', { text: output.label || output.source_path || 'Subtitle' }),
         ]));
         card.appendChild(header);
+        const subtitleSourceTitle = renderSourceStreamTitleLine(output);
+        if (subtitleSourceTitle !== null) {
+            card.appendChild(subtitleSourceTitle);
+        }
 
         const grid = createElement('div', { className: 'workspace-form-grid' });
         grid.appendChild(buildLabeledField('Codec', createElement('input', {
@@ -1156,6 +1246,18 @@
         grid.appendChild(buildLabeledField('Forced', createCheckboxField('disposition_forced', 'Forced', Boolean(output.disposition_forced), output.output_id)));
         card.appendChild(grid);
         return card;
+    }
+
+    function renderSourceStreamTitleLine(output) {
+        const stream = findSourceStream(output);
+        const streamTitle = streamTitleFromScan(stream);
+        if (!streamTitle) {
+            return null;
+        }
+        return createElement('p', {
+            className: 'subtle-row',
+            text: `Original-Streamtitel: ${streamTitle}`,
+        });
     }
 
     function renderJobs() {
@@ -1205,10 +1307,12 @@
             }));
             const actionCell = createElement('td');
             const actions = createElement('div', { className: 'job-actions' });
-            actions.appendChild(createButton('Batch abbrechen', { action: 'cancel' }));
-            actions.appendChild(createButton('Fehler neu starten', { action: 'retry_failed' }));
+            if (batch.status !== 'deleting') {
+                actions.appendChild(createButton('Batch abbrechen', { action: 'cancel' }));
+                actions.appendChild(createButton('Fehler neu starten', { action: 'retry_failed' }));
+            }
             if (!['running', 'cancel_requested'].includes(batch.status || '')) {
-                actions.appendChild(createButton('Batch löschen', { action: 'delete' }));
+                actions.appendChild(createButton(batch.status === 'deleting' ? 'Löschen fortsetzen' : 'Batch löschen', { action: 'delete' }));
             }
             actionCell.appendChild(actions);
             row.appendChild(actionCell);
@@ -1285,7 +1389,7 @@
             sourcePath,
             joinedSources: [],
             templateId,
-            variant: state.workspaceDraft.variant || state.batchSettings.variant,
+            profile_id: state.workspaceDraft.variant || state.batchSettings.variant,
             outputFolder,
         });
     }
@@ -1323,7 +1427,7 @@
         };
         state.workspaceDraft = {
             templateId: data.workspace.mode === 'video' ? String(data.workspace.plan.template.id || firstTemplateId()) : '',
-            variant: data.workspace.mode === 'video' ? (data.workspace.plan.variant || '') : '',
+            variant: data.workspace.mode === 'video' ? (data.workspace.plan.profile?.id || '') : '',
         };
 
         if (request.outputFolder && state.workspace.plan && state.workspace.plan.job) {
@@ -1354,7 +1458,7 @@
             sourcePath: getPrimaryInput().source_path,
             joinedSources: getJoinedInputs().map((input) => input.source_path),
             templateId: state.workspaceDraft.templateId || firstTemplateId(),
-            variant: state.workspaceDraft.variant,
+            profile_id: state.workspaceDraft.variant,
             outputFolder: state.workspace.plan.job.output_folder,
             type: 'video',
         });
@@ -1381,6 +1485,7 @@
                     csrf_token: state.csrfToken,
                     type: 'video',
                     plan: state.workspace.plan,
+                    overwrite: state.workspace.plan.options && state.workspace.plan.options.overwrite,
                 }),
             });
             renderAuthBanner('Video-Job angelegt.');
@@ -1430,7 +1535,7 @@
             sourcePath: getPrimaryInput().source_path,
             joinedSources: joined,
             templateId: state.workspaceDraft.templateId || firstTemplateId(),
-            variant: state.workspaceDraft.variant,
+            profile_id: state.workspaceDraft.variant,
             outputFolder: state.workspace.plan.job.output_folder,
             type: 'video',
         });
@@ -1445,7 +1550,7 @@
             sourcePath: getPrimaryInput().source_path,
             joinedSources: joined,
             templateId: state.workspaceDraft.templateId || firstTemplateId(),
-            variant: state.workspaceDraft.variant,
+            profile_id: state.workspaceDraft.variant,
             outputFolder: state.workspace.plan.job.output_folder,
             type: 'video',
         });
@@ -1617,6 +1722,8 @@
 
         if (target.dataset.workspaceControl === 'templateId') {
             state.workspaceDraft.templateId = target.value;
+            const template = state.templates.find((item) => String(item.id) === String(target.value));
+            state.workspaceDraft.variant = template?.default_profile_id || template?.profiles?.[0]?.id || '';
             state.workspaceDirty = true;
             renderWorkspace();
             return;
@@ -1664,6 +1771,10 @@
         }
 
         output[field] = inputValue(target);
+        if (field === 'mode') {
+            renderWorkspace();
+            return;
+        }
         if (field === 'codec') {
             output.action = output.codec === 'copy' ? 'copy' : 'encode';
             renderWorkspace();
@@ -1918,7 +2029,7 @@
                 source_folder: state.currentFolder || firstInputRoot(),
                 output_folder: state.batchSettings.outputFolder,
                 template_id: Number(state.batchSettings.templateId || firstTemplateId()),
-                variant: state.batchSettings.variant,
+                profile_id: state.batchSettings.variant,
                 items: existingItems.map((item) => ({
                     enabled: Boolean(item.enabled),
                     source_path: item.source_path,
@@ -1980,7 +2091,7 @@
                     source_folder: state.currentFolder || firstInputRoot(),
                     output_folder: state.batchSettings.outputFolder,
                     template_id: Number(state.batchSettings.templateId || firstTemplateId()),
-                    variant: state.batchSettings.variant,
+                    profile_id: state.batchSettings.variant,
                     items: state.batchPreviewItems.map((item) => ({
                         enabled: Boolean(item.enabled),
                         source_path: item.source_path,
@@ -2284,7 +2395,7 @@
             state.batchSettings.outputFolder = state.workspace.plan.job.output_folder || firstOutputRoot();
         }
         if (state.workspace.mode === 'video' && !state.batchSettings.variant) {
-            state.batchSettings.variant = state.workspace.plan.variant || '';
+            state.batchSettings.variant = state.workspace.plan.profile?.id || '';
         }
         if (state.workspace.mode === 'video' && !templateExists(state.batchSettings.templateId) && state.workspace.plan.template) {
             state.batchSettings.templateId = String(state.workspace.plan.template.id);
@@ -2341,6 +2452,16 @@
             dataset: { workspaceControl: 'templateId' },
         });
         syncTemplateSelect(select, selectedValue);
+        return select;
+    }
+
+    function buildProfileSelect(templateId, selectedValue) {
+        const select = createElement('select', { dataset: { workspaceControl: 'variant' } });
+        const template = state.templates.find((item) => String(item.id) === String(templateId)) || state.templates[0];
+        (template && template.profiles ? template.profiles : []).forEach((profile) => {
+            select.appendChild(createElement('option', { text: profile.name, attrs: { value: profile.id } }));
+        });
+        select.value = selectedValue || template?.default_profile_id || select.options[0]?.value || '';
         return select;
     }
 
@@ -2476,7 +2597,30 @@
         return row;
     }
 
+    function formatStreamDetails(stream, baseText) {
+        const bitrate = stream?.bitrate?.human || null;
+        const size = stream?.size?.human || null;
+
+        const extras = [];
+        if (bitrate) {
+            extras.push(`Bitrate ${bitrate}`);
+        }
+
+        if (size) {
+            extras.push(`Größe ${size}`);
+        }
+
+        if (extras.length === 0) {
+            return baseText;
+        }
+
+        return `${baseText} · ${extras.join(' · ')}`;
+    }
+
     function jobActionButtons(job) {
+        if (job.status === 'deleting') {
+            return [createQueueActionButton('delete', 'Löschen fortsetzen', { action: 'delete' })];
+        }
         const buttons = [];
         if (['queued', 'ready', 'paused'].includes(job.status)) {
             buttons.push(createQueueActionButton('move_up', 'Nach oben', { action: 'move_up' }));
@@ -2844,6 +2988,10 @@
             return output.title || '';
         }
 
+        if (output.scope === 'audio' && (output.action === 'copy' || output.codec === 'copy')) {
+            return streamTitleFromCopyOutput(output, stream);
+        }
+
         return renderNamingTemplate(
             namingTemplateForOutput(output),
             output,
@@ -2913,6 +3061,35 @@
             .replaceAll('{{forced_suffix}}', forcedSuffix);
 
         return rendered.replace(/\s{2,}/g, ' ').trim();
+    }
+
+    function streamTitleFromCopyOutput(output, stream) {
+        const metadataTitle = resolveAudioCopyTitleFromMetadata(output, stream);
+        if (metadataTitle) {
+            return metadataTitle;
+        }
+
+        return stream && typeof stream.title === 'string' && stream.title.trim() !== ''
+            ? stream.title.trim()
+            : '';
+    }
+
+    function resolveAudioCopyTitleFromMetadata(output, stream) {
+        if (stream && typeof stream.title === 'string' && stream.title.trim() !== '') {
+            return stream.title.trim();
+        }
+
+        const language = String((stream && stream.language && stream.language.human) || '').trim();
+        const channels = String(stream && stream.channels && stream.channels.layout ? stream.channels.layout : '').trim();
+        if (language === '') {
+            return channels;
+        }
+
+        if (channels === '') {
+            return language;
+        }
+
+        return `${language} (${channels})`;
     }
 
     function renderLegacyLanguageToken(argument, streamTitle, langShort, langHuman) {

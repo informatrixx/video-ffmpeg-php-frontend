@@ -26,7 +26,8 @@ try {
         !empty($payload['recursive']),
         (string) ($payload['output_folder'] ?? ''),
         $selection,
-        isset($payload['variant']) ? (string) $payload['variant'] : null,
+        isset($payload['profile_id']) ? (string) $payload['profile_id'] : (isset($payload['variant']) ? (string) $payload['variant'] : null),
+        !empty($payload['overwrite']),
         is_array($payload['items'] ?? null) ? $payload['items'] : []
     );
     $previewItems = array_map(

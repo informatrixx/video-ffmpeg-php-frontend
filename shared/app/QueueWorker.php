@@ -19,6 +19,8 @@ final class QueueWorker
      * @var resource|null
      */
     private $process = null;
+    /** @var resource|null */
+    private $temporaryOutputLock = null;
 
     /**
      * @var array<int, resource>
@@ -36,6 +38,10 @@ final class QueueWorker
     private array $stderrTail = [];
     private float $lastProgressPercent = -1.0;
     private int $lastProgressEventAt = 0;
+    private float $lastProgressSeconds = 0.0;
+    private float $lastProgressSampleAt = 0.0;
+    private ?float $lastProgressSpeed = null;
+    private bool $progressHasReachedEndMarker = false;
     private ?string $lastReportSignature = null;
     private int $lastReportAt = 0;
     private array $backgroundAnalysisTasks = [];
@@ -53,7 +59,11 @@ final class QueueWorker
     public function run(bool $singleShot = false): void
     {
         $this->installSignalHandlers();
-        $this->repository->recoverInterruptedJobs();
+        $recover = fn (array $job): bool => $this->runtime->paths()->discardTemporaryVideoOutput($job);
+        $stopOrphan = fn (array $job): bool => $this->stopOrphanedProcess($job);
+        $recoverPublication = fn (array $job): ?array => $this->runtime->paths()->recoveredPublication($job);
+        $this->repository->recoverInterruptedJobs($recover, $stopOrphan, $recoverPublication);
+        $nextRecoveryAt = time() + 5;
         $this->reportState('idle', ['message' => 'Worker booted']);
 
         $processedAny = false;
@@ -73,6 +83,11 @@ final class QueueWorker
                 continue;
             }
 
+            if (time() >= $nextRecoveryAt) {
+                $this->repository->recoverInterruptedJobs($recover, $stopOrphan, $recoverPublication);
+                $nextRecoveryAt = time() + 5;
+            }
+
             $job = $this->repository->acquireNextRunnableJob(getmypid());
             if ($job === null) {
                 if ($singleShot) {
@@ -89,14 +104,14 @@ final class QueueWorker
         }
 
         if ($this->process !== null && $this->activeJob !== null) {
-            $this->terminateProcessGroup(SIGTERM);
+            $this->terminateProcessGroup($this->activePaused ? SIGKILL : SIGTERM);
             $this->repository->markJobCancelled($this->activeJob['id'], [
                 'command' => $this->activeCommand['command'] ?? [],
                 'output_path' => $this->activeCommand['output_path'] ?? null,
                 'stderr_tail' => $this->stderrTail,
                 'message' => 'Worker shutdown requested',
             ]);
-            $this->cleanupActiveProcess();
+            $this->cleanupActiveProcess(true);
         }
 
         $this->terminateBackgroundAnalysisTasks();
@@ -131,8 +146,20 @@ final class QueueWorker
         $this->stderrTail = [];
         $this->lastProgressPercent = -1.0;
         $this->lastProgressEventAt = 0;
+        $this->lastProgressSeconds = 0.0;
+        $this->lastProgressSampleAt = 0.0;
+        $this->lastProgressSpeed = null;
+        $this->progressHasReachedEndMarker = false;
 
         try {
+            if (!$this->runtime->paths()->discardTemporaryVideoOutput($job)) {
+                throw new \RuntimeException('Previous temporary output could not be safely removed: ' . $job['temporary_output_path']);
+            }
+            if (isset($job['temporary_output_path'])) {
+                $this->repository->clearTemporaryOutput($job['id'], $job['temporary_output_path']);
+                $job['temporary_output_path'] = null;
+                $this->activeJob = $job;
+            }
             $job = $this->prepareJob($job);
             $this->activeJob = $job;
             $command = $this->buildCommand($job);
@@ -141,6 +168,7 @@ final class QueueWorker
             $job = $this->repository->updateJobStatus($job['id'], 'running', 'Job starting', [
                 'output_folder' => $command['output']['folder'],
                 'output_file' => $command['output']['file_name'],
+                'temporary_output_path' => $command['temporary_output_path'] ?? null,
                 'result' => [
                     'command' => $command['command'],
                     'output_path' => $command['output_path'],
@@ -155,6 +183,19 @@ final class QueueWorker
                 1 => ['pipe', 'w'],
                 2 => ['pipe', 'w'],
             ];
+            if (isset($command['temporary_output_path'])) {
+                $lockPath = $command['temporary_output_path'] . '.lock';
+                $lock = @fopen($lockPath, 'x+b');
+                if ($lock === false) {
+                    throw new \RuntimeException("Could not create temporary output lock: {$lockPath}");
+                }
+                $this->temporaryOutputLock = $lock;
+                if (!flock($lock, LOCK_EX | LOCK_NB)) {
+                    throw new \RuntimeException("Could not lock temporary output: {$lockPath}");
+                }
+                // FFmpeg inherits the open lock, so it remains held if PHP dies.
+                $descriptorSpec[3] = $lock;
+            }
 
             $process = proc_open(
                 array_merge(['/usr/bin/setsid'], $command['command']),
@@ -195,6 +236,7 @@ final class QueueWorker
                 'output_path' => $command['output_path'],
             ]);
         } catch (\Throwable $throwable) {
+            $this->terminateProcessGroup(SIGTERM);
             $currentJob = $this->repository->getJob($job['id']) ?? $job;
             if (in_array(($currentJob['status'] ?? ''), ['cancel_requested', 'cancelled'], true)) {
                 $this->repository->markJobCancelled($job['id'], [
@@ -207,7 +249,7 @@ final class QueueWorker
                     'job_id' => $job['id'],
                     'message' => $throwable->getMessage(),
                 ]);
-                $this->cleanupActiveProcess();
+                $this->cleanupActiveProcess(true);
                 return;
             }
 
@@ -219,7 +261,7 @@ final class QueueWorker
                 'job_id' => $job['id'],
                 'message' => $throwable->getMessage(),
             ]);
-            $this->cleanupActiveProcess();
+            $this->cleanupActiveProcess(true);
         }
     }
 
@@ -233,7 +275,7 @@ final class QueueWorker
         $job = $this->repository->getJob($this->activeJob['id']);
         if ($job === null) {
             $this->terminateProcessGroup(SIGTERM);
-            $this->cleanupActiveProcess();
+            $this->cleanupActiveProcess(true);
             return;
         }
 
@@ -256,12 +298,13 @@ final class QueueWorker
     {
         if ($job['status'] === 'cancel_requested') {
             if ($this->cancelSentAt === null) {
-                $this->terminateProcessGroup(SIGTERM);
+                $signal = $this->activePaused ? SIGKILL : SIGTERM;
+                $this->terminateProcessGroup($signal);
                 $this->cancelSentAt = time();
                 $this->reportState('cancel_requested', ['job_id' => $job['id']]);
                 $this->repository->appendEvent($job['id'], 'control', [
-                    'message' => 'SIGTERM sent to worker process group',
-                    'signal' => 'SIGTERM',
+                    'message' => 'Cancellation signal sent to worker process group',
+                    'signal' => $signal === SIGKILL ? 'SIGKILL' : 'SIGTERM',
                 ]);
                 return;
             }
@@ -329,15 +372,29 @@ final class QueueWorker
         if (in_array($job['status'], ['cancel_requested', 'cancelled'], true) || $this->shutdownRequested) {
             $this->repository->markJobCancelled($job['id'], $result);
             $this->reportState('cancelled', ['job_id' => $job['id']]);
-            $this->cleanupActiveProcess();
+            $this->cleanupActiveProcess(true);
             return;
         }
 
         if ($exitCode === 0) {
-            $result = $this->updateCompletedOutputMetadata($job, $result);
+            if (($this->activeCommand['kind'] ?? 'ffmpeg') === 'ffmpeg') {
+                $result = $this->updateCompletedOutputMetadata($job, $result);
+                $result['temporary_output_path'] = $this->activeCommand['temporary_output_path'] ?? null;
+                try {
+                    $result = $this->finalizeCompletedVideoOutput($result);
+                } catch (\Throwable $throwable) {
+                    $this->repository->markJobFailed($job['id'], $throwable->getMessage(), $result);
+                    $this->reportState('failed', [
+                        'job_id' => $job['id'],
+                        'message' => $throwable->getMessage(),
+                    ]);
+                    $this->cleanupActiveProcess();
+                    return;
+                }
+            }
             $this->repository->markJobCompleted($job['id'], $result);
             $this->reportState('completed', ['job_id' => $job['id']]);
-            $this->cleanupActiveProcess();
+            $this->cleanupActiveProcess(true);
             return;
         }
 
@@ -349,7 +406,7 @@ final class QueueWorker
             'job_id' => $job['id'],
             'message' => $message,
         ]);
-        $this->cleanupActiveProcess();
+        $this->cleanupActiveProcess(true);
     }
 
     private function drainProcessPipes(): void
@@ -408,6 +465,8 @@ final class QueueWorker
 
     private function parseProgressBuffer(): void
     {
+        $this->stderrBuffer = (string) str_replace(["\r\n", "\r"], "\n", $this->stderrBuffer);
+
         while (($position = strpos($this->stderrBuffer, "\n")) !== false) {
             $line = trim(substr($this->stderrBuffer, 0, $position));
             $this->stderrBuffer = (string) substr($this->stderrBuffer, $position + 1);
@@ -417,7 +476,8 @@ final class QueueWorker
             }
 
             [$key, $value] = explode('=', $line, 2);
-            $this->progressPacket[$key] = $value;
+            $key = trim((string) $key);
+            $this->progressPacket[$key] = trim((string) $value);
 
             if ($key === 'progress') {
                 $this->emitProgressPacket($this->progressPacket);
@@ -432,18 +492,39 @@ final class QueueWorker
             return;
         }
 
+        $now = microtime(true);
         $duration = (float) ($this->activeJob['analysis']['info']['duration_seconds'] ?? 0.0);
-        $processedSeconds = $this->extractProcessedSeconds($packet);
         $progressValue = isset($packet['progress']) ? (string) $packet['progress'] : 'continue';
+        $isEndPacket = $progressValue === 'end';
+        $frame = $this->extractFrameNumber($packet);
+        $fps = $this->extractFps($packet);
+        $extractedSeconds = $this->extractProcessedSeconds($packet);
+        $processedSeconds = $this->resolveProcessedSeconds(
+            $extractedSeconds,
+            $now,
+            $isEndPacket,
+            $duration
+        );
+
         $percent = null;
         if ($duration > 0 && $processedSeconds !== null) {
             $percent = min(100.0, round(($processedSeconds / $duration) * 100, 2));
         }
-        if ($progressValue === 'end') {
-            $percent = 100.0;
+        if ($isEndPacket && $duration > 0.0) {
+            $processedSeconds = $duration;
+            $percent = min(99.99, $percent ?? 0.0);
+            $this->progressHasReachedEndMarker = true;
+        }
+
+        if ($percent !== null && $percent >= 100.0) {
+            $percent = 99.99;
         }
 
         $speed = $this->extractSpeed($packet);
+        if ($speed !== null) {
+            $this->lastProgressSpeed = $speed;
+        }
+
         $etaSeconds = null;
         if ($duration > 0 && $processedSeconds !== null && $speed !== null && $speed > 0) {
             $etaSeconds = max(0, (int) round(($duration - $processedSeconds) / $speed));
@@ -456,13 +537,12 @@ final class QueueWorker
             'duration_seconds' => $duration > 0 ? $duration : null,
             'speed' => isset($packet['speed']) ? (string) $packet['speed'] : null,
             'eta_seconds' => $etaSeconds,
-            'frame' => isset($packet['frame']) ? (int) $packet['frame'] : null,
-            'fps' => isset($packet['fps']) && is_numeric($packet['fps']) ? (float) $packet['fps'] : null,
+            'frame' => $frame,
+            'fps' => $fps,
             'bitrate' => $packet['bitrate'] ?? null,
         ];
 
         $emitEvent = false;
-        $now = time();
         if ($progressValue === 'end') {
             $emitEvent = true;
         } elseif ($percent !== null && ($this->lastProgressPercent < 0 || ($percent - $this->lastProgressPercent) >= 5)) {
@@ -476,29 +556,89 @@ final class QueueWorker
             $this->lastProgressPercent = $percent;
         }
         if ($emitEvent) {
-            $this->lastProgressEventAt = $now;
+            $this->lastProgressEventAt = (int) $now;
         }
     }
 
     private function extractProcessedSeconds(array $packet): ?float
     {
-        if (!empty($packet['out_time'])) {
-            $parts = explode(':', (string) $packet['out_time']);
-            if (count($parts) === 3) {
-                return ((float) $parts[0] * 3600) + ((float) $parts[1] * 60) + (float) $parts[2];
+        if (isset($packet['out_time'])) {
+            $seconds = $this->parseOutTimeToSeconds((string) $packet['out_time']);
+            if ($seconds !== null && is_finite($seconds) && $seconds >= 0.0) {
+                return $seconds;
             }
         }
 
-        if (isset($packet['out_time_us']) && is_numeric($packet['out_time_us'])) {
-            return ((float) $packet['out_time_us']) / 1000000.0;
-        }
-
-        if (isset($packet['out_time_ms']) && is_numeric($packet['out_time_ms'])) {
-            $value = (float) $packet['out_time_ms'];
-            return $value > 100000 ? $value / 1000000.0 : $value / 1000.0;
+        // FFmpeg reports microseconds in both fields.
+        foreach (['out_time_us', 'out_time_ms'] as $key) {
+            $value = $this->parseNumericProgressValue((string) ($packet[$key] ?? ''));
+            if ($value !== null && is_finite($value) && $value >= 0.0) {
+                return $value / 1_000_000.0;
+            }
         }
 
         return null;
+    }
+
+    private function parseOutTimeToSeconds(string $value): ?float
+    {
+        $value = trim($value);
+        if ($value === '' || $value === 'N/A') {
+            return null;
+        }
+
+        $normalized = str_replace(',', '.', $value);
+        $parts = explode(':', $normalized);
+        if (count($parts) !== 3) {
+            if (is_numeric($normalized)) {
+                return (float) $normalized;
+            }
+
+            return null;
+        }
+
+        if (!$this->isNumericProgressValue($parts[0]) || !$this->isNumericProgressValue($parts[1]) || !$this->isNumericProgressValue($parts[2])) {
+            return null;
+        }
+
+        $seconds = (abs((float) $parts[0]) * 3600.0) + ((float) $parts[1] * 60.0) + (float) $parts[2];
+        return str_starts_with($normalized, '-') ? -$seconds : $seconds;
+    }
+
+    private function resolveProcessedSeconds(?float $packetSeconds, float $sampleAt, bool $isEndPacket, float $duration): ?float
+    {
+        if ($duration > 0.0 && ($isEndPacket || $this->progressHasReachedEndMarker)) {
+            $this->progressHasReachedEndMarker = true;
+            return $duration;
+        }
+
+        if ($packetSeconds === null || !is_finite($packetSeconds) || $packetSeconds < $this->lastProgressSeconds) {
+            return $this->estimateProcessedSeconds($duration, $sampleAt);
+        }
+
+        if ($duration > 0.0) {
+            $packetSeconds = min($packetSeconds, $duration);
+        }
+
+        $this->lastProgressSeconds = $packetSeconds;
+        $this->lastProgressSampleAt = $sampleAt;
+        return $packetSeconds;
+    }
+
+    private function estimateProcessedSeconds(float $duration, float $sampleAt): ?float
+    {
+        if ($duration <= 0.0) {
+            return $this->lastProgressSampleAt > 0.0 ? $this->lastProgressSeconds : null;
+        }
+
+        if ($this->lastProgressSampleAt <= 0.0) {
+            return 0.0;
+        }
+
+        // Keep estimates out of the measured baseline so a later valid packet can correct them.
+        $elapsed = max(0.0, $sampleAt - $this->lastProgressSampleAt);
+        $speed = max(0.0, $this->lastProgressSpeed ?? 0.0);
+        return min($duration, $this->lastProgressSeconds + $speed * $elapsed);
     }
 
     private function extractSpeed(array $packet): ?float
@@ -507,8 +647,75 @@ final class QueueWorker
             return null;
         }
 
-        $speed = rtrim((string) $packet['speed'], 'x');
-        return is_numeric($speed) ? (float) $speed : null;
+        if (!is_scalar($packet['speed'])) {
+            return null;
+        }
+
+        $speed = trim((string) $packet['speed']);
+        if ($speed === '') {
+            return null;
+        }
+
+        if (preg_match('/^(?<value>[+-]?\d+(?:[\\.,]\d+)?)/', $speed, $matches) === 1) {
+            return (float) str_replace(',', '.', $matches['value']);
+        }
+
+        return null;
+    }
+
+    private function extractFrameNumber(array $packet): ?int
+    {
+        if (!isset($packet['frame'])) {
+            return null;
+        }
+
+        if (!is_scalar($packet['frame']) || !$this->isNumericProgressValue($packet['frame'])) {
+            return null;
+        }
+
+        $value = (float) $this->parseNumericProgressValue($packet['frame']);
+        if ($value < 0.0) {
+            return null;
+        }
+
+        return (int) floor($value);
+    }
+
+    private function extractFps(array $packet): ?float
+    {
+        if (!isset($packet['fps'])) {
+            return null;
+        }
+
+        if (!is_scalar($packet['fps'])) {
+            return null;
+        }
+
+        $value = $this->parseNumericProgressValue((string) $packet['fps']);
+        if ($value === null) {
+            return null;
+        }
+
+        if ($value <= 0.0) {
+            return null;
+        }
+
+        return $value;
+    }
+
+    private function isNumericProgressValue(mixed $value): bool
+    {
+        if (!is_scalar($value)) {
+            return false;
+        }
+
+        return $this->parseNumericProgressValue((string) $value) !== null;
+    }
+
+    private function parseNumericProgressValue(string $value): ?float
+    {
+        $normalized = str_replace(',', '.', trim($value));
+        return is_numeric($normalized) ? (float) $normalized : null;
     }
 
     private function collectStderrTail(string $chunk): void
@@ -540,7 +747,44 @@ final class QueueWorker
         @posix_kill(-$this->activePid, $signal);
     }
 
-    private function cleanupActiveProcess(): void
+    private function stopOrphanedProcess(array $job): bool
+    {
+        $pid = (int) ($job['worker_pid'] ?? 0);
+        $process = ProcessIdentity::read($pid);
+        if ($process === null) {
+            return !ProcessIdentity::exists($pid);
+        }
+        if (!$process['alive']) {
+            return true;
+        }
+
+        $token = $job['worker_process_token'] ?? null;
+        if ($token !== null && $token !== $process['token']) {
+            return true;
+        }
+        if ($token === null) {
+            // Older jobs can prove encoder ownership through the inherited attempt lock.
+            if (!isset($job['temporary_output_path'])) {
+                return false;
+            }
+            clearstatcache(true);
+            $lock = @stat($job['temporary_output_path'] . '.lock');
+            $descriptor = @stat("/proc/{$pid}/fd/3");
+            if ($lock === false || $descriptor === false
+                || $lock['dev'] !== $descriptor['dev'] || $lock['ino'] !== $descriptor['ino']
+            ) {
+                return false;
+            }
+        }
+        if ($process['group'] === $pid && ProcessIdentity::read($pid) === $process) {
+            // An orphaned stopped encoder cannot handle SIGTERM or complete its output.
+            @posix_kill(-$pid, SIGKILL);
+        }
+
+        return false;
+    }
+
+    private function cleanupActiveProcess(bool $discardTemporaryOutput = false): void
     {
         foreach ($this->pipes as $pipe) {
             if (is_resource($pipe)) {
@@ -551,6 +795,16 @@ final class QueueWorker
 
         if (is_resource($this->process)) {
             proc_close($this->process);
+        }
+
+        if (is_resource($this->temporaryOutputLock)) {
+            fclose($this->temporaryOutputLock);
+            $this->temporaryOutputLock = null;
+            if ($discardTemporaryOutput && isset($this->activeJob['temporary_output_path'])
+                && $this->runtime->paths()->discardTemporaryVideoOutput($this->activeJob)
+            ) {
+                $this->repository->clearTemporaryOutput($this->activeJob['id'], $this->activeJob['temporary_output_path']);
+            }
         }
 
         $this->process = null;
@@ -565,6 +819,93 @@ final class QueueWorker
         $this->stderrTail = [];
         $this->lastProgressPercent = -1.0;
         $this->lastProgressEventAt = 0;
+        $this->lastProgressSeconds = 0.0;
+        $this->lastProgressSampleAt = 0.0;
+        $this->lastProgressSpeed = null;
+        $this->progressHasReachedEndMarker = false;
+    }
+
+    private function finalizeCompletedVideoOutput(array $result): array
+    {
+        $activeCommand = is_array($this->activeCommand) ? $this->activeCommand : [];
+        $temporaryPath = (string) (
+            $activeCommand['temporary_output_path']
+            ?? $result['temporary_output_path']
+            ?? $result['output_path']
+            ?? ''
+        );
+        $finalPath = (string) (
+            $activeCommand['final_output_path']
+            ?? $result['final_output_path']
+            ?? ($activeCommand['output']['path'] ?? '')
+        );
+
+        if ($temporaryPath === '' || $finalPath === '') {
+            return $result;
+        }
+
+        $strategy = $this->resolveOutputConflictStrategy($activeCommand);
+        $finalPath = $this->runtime->paths()->finalizeVideoOutput(
+            $temporaryPath,
+            $finalPath,
+            $strategy,
+            $activeCommand['input_paths'] ?? [],
+            function (string $target, array $identity) use ($temporaryPath, $strategy, $result): void {
+                $result['pending_publication'] = [
+                    'temporary_path' => $temporaryPath,
+                    'target' => $target,
+                    'identity' => $identity,
+                    'strategy' => $strategy,
+                ];
+                $this->repository->recordOutputPublication($this->activeJob['id'], $temporaryPath, $result);
+            }
+        );
+
+        $result['output_path'] = $finalPath;
+        $result['temporary_output_path'] = $temporaryPath;
+        $result['final_output_path'] = $finalPath;
+
+        return $result;
+    }
+
+    private function resolveOutputConflictStrategy(array $activeCommand): string
+    {
+        $plan = is_array($this->activeJob['compiled_plan'] ?? null)
+            ? $this->activeJob['compiled_plan']
+            : (is_array($activeCommand['compiled_plan'] ?? null) ? $activeCommand['compiled_plan'] : []);
+        if (!is_array($plan)) {
+            $plan = [];
+        }
+
+        $compiledOverride = $activeCommand['output_file_exists_strategy'] ?? null;
+        if (is_string($compiledOverride)) {
+            $compiledOverride = strtolower(trim($compiledOverride));
+            if (in_array($compiledOverride, ['move', 'overwrite', 'error'], true)) {
+                return $compiledOverride;
+            }
+        }
+
+        $options = is_array($plan['options'] ?? null) ? $plan['options'] : [];
+        $override = $options['overwrite_output'] ?? $options['overwrite'] ?? null;
+        if (is_bool($override)) {
+            return $override ? 'overwrite' : 'move';
+        }
+
+        if (is_string($override)) {
+            $normalized = strtolower(trim($override));
+            if (in_array($normalized, ['1', 'true', 'yes', 'on'], true)) {
+                return 'overwrite';
+            }
+            if (in_array($normalized, ['0', 'false', 'no', 'off'], true)) {
+                return 'move';
+            }
+        }
+
+        if (is_numeric($override)) {
+            return (int) $override !== 0 ? 'overwrite' : 'move';
+        }
+
+        return $this->config->outputFileExistsStrategy();
     }
 
     private function updateCompletedOutputMetadata(array $job, array $result): array

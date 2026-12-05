@@ -10,11 +10,13 @@ final class Repository
 {
     private PDO $pdo;
     private TemplateEngine $templateEngine;
+    private PathService $paths;
 
-    public function __construct(PDO $pdo, TemplateEngine $templateEngine)
+    public function __construct(PDO $pdo, TemplateEngine $templateEngine, PathService $paths)
     {
         $this->pdo = $pdo;
         $this->templateEngine = $templateEngine;
+        $this->paths = $paths;
         $this->ensureDefaultTemplate();
     }
 
@@ -168,11 +170,13 @@ final class Repository
                 id, batch_id, type, source_path, output_folder, output_file, title, status, position,
                 template_id, template_version_id, analysis_json, compiled_plan_json, progress_json, result_json,
                 error_text, worker_pid, started_at, finished_at, last_heartbeat_at, created_at, updated_at
-            ) VALUES (
+            ) SELECT
                 :id, :batch_id, :type, :source_path, :output_folder, :output_file, :title, :status, :position,
                 :template_id, :template_version_id, :analysis_json, :compiled_plan_json, :progress_json, :result_json,
                 :error_text, :worker_pid, :started_at, :finished_at, :last_heartbeat_at, :created_at, :updated_at
-            )'
+             WHERE :batch_id IS NULL OR EXISTS (
+                 SELECT 1 FROM batches WHERE id = :batch_id AND deletion_requested = 0
+             )'
         );
 
         $statement->execute([
@@ -200,6 +204,10 @@ final class Repository
             'updated_at' => $now,
         ]);
 
+        if ($statement->rowCount() !== 1) {
+            throw new \RuntimeException('Cannot add a job to a missing batch or a batch pending deletion');
+        }
+
         $this->appendEvent($jobId, 'status', [
             'status' => $payload['status'] ?? 'queued',
             'message' => 'Job created',
@@ -226,7 +234,10 @@ final class Repository
             $statement = $this->pdo->query(
                 "SELECT id
                  FROM jobs
-                 WHERE status IN ('queued', 'ready')
+                 WHERE status IN ('queued', 'ready') AND worker_pid IS NULL AND owner_pid IS NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM batches WHERE id = jobs.batch_id AND deletion_requested = 1
+                   )
                  ORDER BY position ASC, created_at ASC
                  LIMIT 1"
             );
@@ -241,6 +252,8 @@ final class Repository
                 'UPDATE jobs
                  SET status = :status,
                      worker_pid = :worker_pid,
+                     owner_pid = :owner_pid,
+                     owner_process_token = :owner_process_token,
                      started_at = COALESCE(started_at, :started_at),
                      finished_at = NULL,
                      last_heartbeat_at = :last_heartbeat_at,
@@ -251,6 +264,8 @@ final class Repository
             $update->execute([
                 'status' => 'running',
                 'worker_pid' => $workerPid,
+                'owner_pid' => $workerPid,
+                'owner_process_token' => $workerPid !== null ? (ProcessIdentity::read($workerPid)['token'] ?? null) : null,
                 'started_at' => $now,
                 'last_heartbeat_at' => $now,
                 'updated_at' => $now,
@@ -281,32 +296,124 @@ final class Repository
         return $job;
     }
 
-    public function recoverInterruptedJobs(): void
+    public function recoverInterruptedJobs(
+        callable $discardTemporaryOutput,
+        ?callable $stopOrphan = null,
+        ?callable $recoverPublication = null
+    ): void
     {
+        // Serialize recovery with claims and control actions from other processes.
+        $this->pdo->exec('BEGIN IMMEDIATE');
+        try {
+            $publishedJobs = $this->recoverInterruptedJobsLocked($discardTemporaryOutput, $stopOrphan, $recoverPublication);
+            $this->pdo->exec('COMMIT');
+        } catch (\Throwable $error) {
+            $this->pdo->exec('ROLLBACK');
+            throw $error;
+        }
+        foreach ($publishedJobs as $job) {
+            if ($discardTemporaryOutput($job)) {
+                $this->clearTemporaryOutput($job['id'], $job['temporary_output_path']);
+            }
+        }
+    }
+
+    private function recoverInterruptedJobsLocked(
+        callable $discardTemporaryOutput,
+        ?callable $stopOrphan,
+        ?callable $recoverPublication
+    ): array
+    {
+        $publishedJobs = [];
         $statement = $this->pdo->query(
-            "SELECT id, batch_id, status FROM jobs
+            "SELECT * FROM jobs
              WHERE status IN ('running', 'cancel_requested')
                 OR (status = 'paused' AND worker_pid IS NOT NULL)
-                OR (status IN ('queued', 'ready', 'failed', 'completed', 'cancelled') AND worker_pid IS NOT NULL)"
+                OR (status IN ('queued', 'ready', 'failed', 'completed', 'cancelled') AND worker_pid IS NOT NULL)
+                OR owner_pid IS NOT NULL
+                OR (status IN ('completed', 'cancelled') AND temporary_output_path IS NOT NULL)"
         );
 
         foreach ($statement->fetchAll() as $row) {
+            $job = $this->hydrateJob($row);
+            $ownerPid = (int) ($row['owner_pid'] ?? $job['result']['started_by_worker_pid'] ?? 0);
+            $owner = ProcessIdentity::read($ownerPid);
+            $ownerToken = $row['owner_process_token'] ?? null;
+            $ownerIsAlive = $owner === null
+                ? ProcessIdentity::exists($ownerPid)
+                : $owner['alive'] && ($ownerToken === null || $owner['token'] === $ownerToken);
+            if ($ownerIsAlive) {
+                continue;
+            }
+            $pid = (int) ($row['worker_pid'] ?? 0);
+            if ($pid !== $ownerPid && $stopOrphan !== null && !$stopOrphan($job)) {
+                continue;
+            }
+            $publishedResult = $recoverPublication !== null ? $recoverPublication($job) : null;
+            if ($publishedResult !== null) {
+                if (isset($publishedResult['publication_conflict'])) {
+                    $this->markJobFailed(
+                        $job['id'],
+                        'Cannot verify interrupted output publication; automatic retry skipped: ' . $publishedResult['publication_conflict'],
+                        $publishedResult
+                    );
+                    continue;
+                }
+                // Keep the attempt file until COMMIT so recovery can be retried after another crash.
+                $this->markJobCompleted($job['id'], $publishedResult);
+                $publishedJobs[] = $job;
+                continue;
+            }
+            if (!$discardTemporaryOutput($job)) {
+                continue;
+            }
+
             $jobId = (string) $row['id'];
             $status = (string) $row['status'];
+            $fields = [
+                'temporary_output_path' => null,
+                'worker_pid' => null,
+                'worker_process_token' => null,
+                'owner_pid' => null,
+                'owner_process_token' => null,
+            ];
             if ($status === 'cancel_requested') {
-                $this->updateJobStatus($jobId, 'cancelled', 'Recovered cancelled job after worker restart');
+                $this->updateJobStatus($jobId, 'cancelled', 'Recovered cancelled job after worker restart', $fields);
                 continue;
             }
 
             if ($status === 'running') {
-                $this->updateJobStatus($jobId, 'queued', 'Worker restarted; job returned to queue');
+                $this->updateJobStatus($jobId, 'queued', 'Worker restarted; job returned to queue', $fields);
                 continue;
             }
 
-            $this->updateJobFields($jobId, [
-                'worker_pid' => null,
+            $this->updateJobFields($jobId, $fields + [
                 'last_heartbeat_at' => gmdate('c'),
             ]);
+        }
+        return $publishedJobs;
+    }
+
+    public function clearTemporaryOutput(string $jobId, string $path): void
+    {
+        $statement = $this->pdo->prepare(
+            'UPDATE jobs SET temporary_output_path = NULL WHERE id = :id AND temporary_output_path = :path'
+        );
+        $statement->execute(['id' => $jobId, 'path' => $path]);
+    }
+
+    public function recordOutputPublication(string $jobId, string $temporaryPath, array $result): void
+    {
+        $statement = $this->pdo->prepare(
+            'UPDATE jobs SET result_json = :result WHERE id = :id AND temporary_output_path = :path'
+        );
+        $statement->execute([
+            'id' => $jobId,
+            'path' => $temporaryPath,
+            'result' => json_encode($result, JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE),
+        ]);
+        if ($statement->rowCount() !== 1) {
+            throw new \RuntimeException('Output attempt changed before publication');
         }
     }
 
@@ -333,6 +440,9 @@ final class Repository
 
         if (in_array($status, ['completed', 'failed', 'cancelled'], true)) {
             $fields['worker_pid'] = null;
+            $fields['worker_process_token'] = null;
+            $fields['owner_pid'] = null;
+            $fields['owner_process_token'] = null;
             $fields['finished_at'] = gmdate('c');
         }
 
@@ -388,8 +498,10 @@ final class Repository
         $result = is_array($job['result'] ?? null) ? $job['result'] : [];
         $result = array_merge($result, $resultContext);
 
-        return $this->updateJobStatus($jobId, 'running', 'Worker process started', [
+        $status = in_array($job['status'], ['paused', 'cancel_requested'], true) ? $job['status'] : 'running';
+        return $this->updateJobStatus($jobId, $status, 'Worker process started', [
             'worker_pid' => $workerPid,
+            'worker_process_token' => ProcessIdentity::read($workerPid)['token'] ?? null,
             'result' => $result,
             'progress' => [
                 'phase' => 'starting',
@@ -403,7 +515,7 @@ final class Repository
 
     public function markJobCompleted(string $jobId, array $result = []): array
     {
-        return $this->updateJobStatus($jobId, 'completed', 'Job completed', [
+        $fields = [
             'error_text' => null,
             'result' => $result,
             'progress' => [
@@ -412,7 +524,12 @@ final class Repository
                 'speed' => null,
                 'eta_seconds' => 0,
             ],
-        ]);
+        ];
+        if (!empty($result['final_output_path'])) {
+            $fields['output_file'] = basename($result['final_output_path']);
+        }
+
+        return $this->updateJobStatus($jobId, 'completed', 'Job completed', $fields);
     }
 
     public function markJobFailed(string $jobId, string $message, array $result = []): array
@@ -518,17 +635,24 @@ final class Repository
 
     public function deleteJob(string $jobId): void
     {
-        $job = $this->getJob($jobId);
+        $this->requestDeletion(fn () => array_filter([$this->getJob($jobId)]));
+        $this->pdo->exec('BEGIN IMMEDIATE');
+        try {
+            $job = $this->getJob($jobId);
+            if ($job !== null) {
+                $this->discardJobOutputForDeletion($job);
+                $statement = $this->pdo->prepare('DELETE FROM jobs WHERE id = :id');
+                $statement->execute(['id' => $jobId]);
+            }
+            $this->pdo->exec('COMMIT');
+        } catch (\Throwable $error) {
+            $this->pdo->exec('ROLLBACK');
+            throw $error;
+        }
+
         if ($job === null) {
             return;
         }
-
-        if (in_array($job['status'], ['running', 'cancel_requested'], true)) {
-            throw new \RuntimeException('Active jobs must be cancelled before deletion');
-        }
-
-        $statement = $this->pdo->prepare('DELETE FROM jobs WHERE id = :id');
-        $statement->execute(['id' => $jobId]);
         $this->appendRuntimeEvent('job.deleted', 'job', $jobId, [
             'id' => $jobId,
         ]);
@@ -565,10 +689,14 @@ final class Repository
             throw new \RuntimeException('Job not found');
         }
 
+        if ($job['status'] === 'deleting' && $action !== 'delete') {
+            throw new \RuntimeException('Job deletion is pending');
+        }
+
         return match ($action) {
             'pause' => $this->updateJobStatus($jobId, 'paused', 'Pause requested'),
             'resume' => $this->updateJobStatus($jobId, 'queued', 'Resume requested'),
-            'cancel' => in_array($job['status'], ['running', 'paused'], true)
+            'cancel' => in_array($job['status'], ['running', 'paused', 'cancel_requested'], true) || $job['worker_pid'] !== null
                 ? $this->updateJobStatus($jobId, 'cancel_requested', 'Cancel requested')
                 : $this->markJobCancelled($jobId, $job['result'] ?? []),
             'retry' => $this->retryJob($jobId),
@@ -580,6 +708,27 @@ final class Repository
     }
 
     public function createBatch(
+        string $label,
+        string $sourceFolder,
+        bool $recursive,
+        string $outputFolder,
+        ?int $templateId,
+        ?int $templateVersionId,
+        array $jobPayloads
+    ): array
+    {
+        $this->pdo->beginTransaction();
+        try {
+            $batch = $this->insertBatch($label, $sourceFolder, $recursive, $outputFolder, $templateId, $templateVersionId, $jobPayloads);
+            $this->pdo->commit();
+            return $batch;
+        } catch (\Throwable $error) {
+            $this->pdo->rollBack();
+            throw $error;
+        }
+    }
+
+    private function insertBatch(
         string $label,
         string $sourceFolder,
         bool $recursive,
@@ -642,7 +791,7 @@ final class Repository
 
     public function listBatchSummaries(int $limit = 20, ?int $beforeId = null): array
     {
-        $sql = 'SELECT id, label, source_folder, recursive, output_folder, status, summary_json, created_at, updated_at
+        $sql = 'SELECT id, label, source_folder, recursive, output_folder, deletion_requested, status, summary_json, created_at, updated_at
                 FROM batches';
         $params = [];
 
@@ -668,7 +817,7 @@ final class Repository
     public function getBatchSummary(int $batchId): ?array
     {
         $statement = $this->pdo->prepare(
-            'SELECT id, label, source_folder, recursive, output_folder, status, summary_json, created_at, updated_at
+            'SELECT id, label, source_folder, recursive, output_folder, deletion_requested, status, summary_json, created_at, updated_at
              FROM batches
              WHERE id = :id'
         );
@@ -719,7 +868,7 @@ final class Repository
             'source_folder' => $batch['source_folder'],
             'recursive' => !empty($batch['recursive']),
             'output_folder' => $batch['output_folder'],
-            'status' => $aggregate['status'],
+            'status' => $batch['deletion_requested'] ? 'deleting' : $aggregate['status'],
             'summary' => $summary,
             'jobs' => $jobs,
             'created_at' => $batch['created_at'],
@@ -729,32 +878,36 @@ final class Repository
 
     public function deleteBatch(int $batchId): void
     {
-        $batch = $this->getBatch($batchId);
+        $this->requestDeletion(fn () => $this->getBatch($batchId)['jobs'] ?? [], $batchId);
+        $this->pdo->exec('BEGIN IMMEDIATE');
+        try {
+            $batch = $this->getBatch($batchId);
+            if ($batch !== null) {
+                if ($batch['status'] !== 'deleting') {
+                    throw new \RuntimeException('Batch deletion was not requested');
+                }
+                foreach ($batch['jobs'] as $job) {
+                    $this->assertJobCanBeDeleted($job);
+                    if ($job['status'] !== 'deleting') {
+                        throw new \RuntimeException('Batch contains a job outside the deletion request: ' . $job['id']);
+                    }
+                }
+                foreach ($batch['jobs'] as $job) {
+                    $this->discardJobOutputForDeletion($job);
+                }
+                $jobDelete = $this->pdo->prepare('DELETE FROM jobs WHERE batch_id = :id');
+                $jobDelete->execute(['id' => $batchId]);
+                $batchDelete = $this->pdo->prepare('DELETE FROM batches WHERE id = :id');
+                $batchDelete->execute(['id' => $batchId]);
+            }
+            $this->pdo->exec('COMMIT');
+        } catch (\Throwable $throwable) {
+            $this->pdo->exec('ROLLBACK');
+            throw $throwable;
+        }
+
         if ($batch === null) {
             return;
-        }
-
-        foreach ($batch['jobs'] as $job) {
-            if (in_array($job['status'], ['running', 'cancel_requested'], true)) {
-                throw new \RuntimeException('Active batches must be cancelled before deletion');
-            }
-        }
-
-        $this->pdo->beginTransaction();
-        try {
-            $jobDelete = $this->pdo->prepare('DELETE FROM jobs WHERE id = :id');
-            foreach ($batch['jobs'] as $job) {
-                $jobDelete->execute(['id' => $job['id']]);
-            }
-
-            $batchDelete = $this->pdo->prepare('DELETE FROM batches WHERE id = :id');
-            $batchDelete->execute(['id' => $batchId]);
-            $this->pdo->commit();
-        } catch (\Throwable $throwable) {
-            if ($this->pdo->inTransaction()) {
-                $this->pdo->rollBack();
-            }
-            throw $throwable;
         }
 
         foreach ($batch['jobs'] as $job) {
@@ -768,16 +921,69 @@ final class Repository
         ]);
     }
 
+    private function requestDeletion(callable $loadJobs, ?int $batchId = null): void
+    {
+        // Commit the intent before touching files. A rollback cannot undo unlink().
+        $this->pdo->exec('BEGIN IMMEDIATE');
+        try {
+            $jobs = $loadJobs();
+            foreach ($jobs as $job) {
+                $this->assertJobCanBeDeleted($job);
+            }
+            if ($batchId !== null) {
+                $statement = $this->pdo->prepare('UPDATE batches SET deletion_requested = 1 WHERE id = :id AND deletion_requested = 0');
+                $statement->execute(['id' => $batchId]);
+                if ($statement->rowCount() === 1) {
+                    $this->appendRuntimeEvent('batch.updated', 'batch', (string) $batchId, $this->getBatchSummary($batchId));
+                }
+            }
+            foreach ($jobs as $job) {
+                if ($job['status'] !== 'deleting') {
+                    $this->updateJobStatus($job['id'], 'deleting', 'Deletion requested', [
+                        'error_text' => 'Deletion pending. Repeat Delete if cleanup is interrupted.',
+                    ]);
+                }
+            }
+            $this->pdo->exec('COMMIT');
+        } catch (\Throwable $error) {
+            $this->pdo->exec('ROLLBACK');
+            throw $error;
+        }
+    }
+
+    private function assertJobCanBeDeleted(array $job): void
+    {
+        if ($job['worker_pid'] !== null || $job['owner_pid'] !== null
+            || in_array($job['status'], ['running', 'cancel_requested'], true)
+        ) {
+            throw new \RuntimeException('Active jobs must be cancelled before deletion: ' . $job['id']);
+        }
+    }
+
+    private function discardJobOutputForDeletion(array $job): void
+    {
+        if (!$this->paths->discardTemporaryVideoOutput($job)) {
+            throw new \RuntimeException('Cannot safely remove temporary output; deletion pending, retry Delete: ' . $job['temporary_output_path']);
+        }
+    }
+
     public function listTemplates(): array
     {
         $statement = $this->pdo->query(
-            'SELECT templates.*, template_versions.version AS published_version
+            'SELECT templates.*, template_versions.version AS published_version,
+                    template_versions.schema_json AS published_schema_json
              FROM templates
              LEFT JOIN template_versions ON template_versions.id = templates.published_version_id
+                 AND template_versions.template_id = templates.id
              ORDER BY templates.name'
         );
 
-        return $statement->fetchAll();
+        return array_map(fn (array $template): array => $this->hydrateTemplateSummary($template), $statement->fetchAll());
+    }
+
+    public function listSelectableTemplates(): array
+    {
+        return array_values(array_filter($this->listTemplates(), static fn (array $template): bool => !empty($template['selectable'])));
     }
 
     public function getTemplate(int $templateId): ?array
@@ -801,33 +1007,37 @@ final class Repository
         }
 
         $template['versions'] = $versions;
+        $template['legacy'] = $this->isLegacyTemplate($template);
+        $template['selectable'] = false;
+        foreach ($versions as $version) {
+            if ((int) $version['id'] === (int) $template['published_version_id']) {
+                $template['selectable'] = ($version['schema']['schema_version'] ?? null) === 2;
+                break;
+            }
+        }
         return $template;
     }
 
     public function getPublishedTemplate(?int $templateId = null): array
     {
         if ($templateId === null) {
-            $statement = $this->pdo->query(
-                'SELECT templates.id
-                 FROM templates
-                 ORDER BY CASE WHEN published_version_id IS NOT NULL THEN 0 ELSE 1 END, id
-                 LIMIT 1'
-            );
-            $row = $statement->fetch();
-            if ($row === false) {
+            $templates = $this->listSelectableTemplates();
+            if ($templates === []) {
                 throw new \RuntimeException('No templates configured');
             }
-            $templateId = (int) $row['id'];
+            $templateId = (int) $templates[0]['id'];
         }
 
         $template = $this->getTemplate($templateId);
         if ($template === null) {
             throw new \RuntimeException('Template not found');
         }
-
         $publishedVersionId = $template['published_version_id'] ?? null;
         foreach ($template['versions'] as $version) {
             if ((int) $version['id'] === (int) $publishedVersionId) {
+                if (($version['schema']['schema_version'] ?? null) !== 2) {
+                    throw new \RuntimeException('Legacy templates are read-only and cannot be used for new jobs');
+                }
                 return [
                     'template' => $template,
                     'version' => $version,
@@ -835,14 +1045,7 @@ final class Repository
             }
         }
 
-        if (!empty($template['versions'])) {
-            return [
-                'template' => $template,
-                'version' => $template['versions'][0],
-            ];
-        }
-
-        throw new \RuntimeException('Template has no versions');
+        throw new \RuntimeException('Template has no published version');
     }
 
     public function createTemplate(array $payload): array
@@ -888,6 +1091,9 @@ final class Repository
         if ($template === null) {
             throw new \RuntimeException('Template not found');
         }
+        if (!empty($template['legacy'])) {
+            throw new \RuntimeException('Legacy templates are read-only');
+        }
 
         $newVersion = (int) max(array_map(static fn (array $row): int => (int) $row['version'], $template['versions'] ?: [['version' => 0]])) + 1;
         $schema = $payload['schema'] ?? ($template['versions'][0]['schema'] ?? $this->templateEngine->buildDefaultSchema());
@@ -921,6 +1127,10 @@ final class Repository
 
     public function publishTemplate(int $templateId, int $versionId): array
     {
+        $template = $this->getTemplate($templateId);
+        if ($template === null || !empty($template['legacy'])) {
+            throw new \RuntimeException('Legacy templates cannot be published');
+        }
         $now = gmdate('c');
         $statement = $this->pdo->prepare(
             'UPDATE template_versions SET status = :status, published_at = :published_at WHERE id = :id AND template_id = :template_id'
@@ -1105,6 +1315,9 @@ final class Repository
             'compiled_plan' => json_decode((string) ($row['compiled_plan_json'] ?? 'null'), true),
             'progress' => json_decode((string) ($row['progress_json'] ?? 'null'), true),
             'result' => json_decode((string) ($row['result_json'] ?? 'null'), true),
+            'temporary_output_path' => $row['temporary_output_path'] ?? null,
+            'owner_pid' => isset($row['owner_pid']) ? (int) $row['owner_pid'] : null,
+            'worker_process_token' => $row['worker_process_token'] ?? null,
             'error_text' => $row['error_text'],
             'worker_pid' => isset($row['worker_pid']) ? (int) $row['worker_pid'] : null,
             'started_at' => $row['started_at'] ?? null,
@@ -1165,13 +1378,15 @@ final class Repository
 
     private function hydrateBatchSummaryRow(array $row): array
     {
+        // A legacy aggregate status alone cannot authorize resuming batch deletion.
+        $status = $row['status'] === 'deleting' ? 'queued' : $row['status'];
         return [
             'id' => (int) $row['id'],
             'label' => $row['label'],
             'source_folder' => $row['source_folder'],
             'recursive' => !empty($row['recursive']),
             'output_folder' => $row['output_folder'],
-            'status' => $row['status'],
+            'status' => !empty($row['deletion_requested']) ? 'deleting' : $status,
             'summary' => json_decode((string) ($row['summary_json'] ?? 'null'), true) ?? [],
             'created_at' => $row['created_at'],
             'updated_at' => $row['updated_at'],
@@ -1180,23 +1395,57 @@ final class Repository
 
     private function ensureDefaultTemplate(): void
     {
-        $statement = $this->pdo->query('SELECT COUNT(*) AS template_count FROM templates');
-        $row = $statement->fetch();
-        if ((int) ($row['template_count'] ?? 0) > 0) {
-            return;
+        foreach ($this->listTemplates() as $template) {
+            if (!empty($template['selectable'])) {
+                return;
+            }
         }
 
         $template = $this->createTemplate([
-            'slug' => 'legacy-default',
-            'name' => 'Legacy Default',
-            'description' => 'Bootstrapped from the legacy decision template.',
+            'slug' => 'basis-neu',
+            'name' => 'Basis (neu)',
+            'description' => 'Neue visuelle Basisvorlage.',
             'schema' => $this->templateEngine->buildDefaultSchema(),
             'publish' => true,
         ]);
 
         if (empty($template)) {
-            throw new \RuntimeException('Unable to seed default template');
+            throw new \RuntimeException('Unable to seed visual default template');
         }
+    }
+
+    private function hydrateTemplateSummary(array $template): array
+    {
+        $publishedSchema = json_decode((string) $template['published_schema_json'], true);
+        unset($template['published_schema_json']);
+        $schema = $publishedSchema;
+        if (($publishedSchema['schema_version'] ?? null) !== 2) {
+            $statement = $this->pdo->prepare(
+                'SELECT schema_json FROM template_versions WHERE template_id = :template_id ORDER BY version DESC LIMIT 1'
+            );
+            $statement->execute(['template_id' => $template['id']]);
+            $schema = json_decode((string) $statement->fetchColumn(), true);
+        }
+        $legacy = ($schema['schema_version'] ?? null) !== 2;
+        $template['legacy'] = $legacy;
+        $template['selectable'] = ($publishedSchema['schema_version'] ?? null) === 2;
+        $template['profile_count'] = is_array($schema['profiles'] ?? null) ? count($schema['profiles']) : 0;
+        $template['default_profile_id'] = $schema['default_profile_id'] ?? null;
+        $template['profiles'] = array_values(array_map(
+            static fn (array $profile): array => ['id' => (string) ($profile['id'] ?? ''), 'name' => (string) ($profile['name'] ?? '')],
+            is_array($schema['profiles'] ?? null) ? $schema['profiles'] : []
+        ));
+        return $template;
+    }
+
+    private function isLegacyTemplate(array $template): bool
+    {
+        foreach (($template['versions'] ?? []) as $version) {
+            if (($version['schema']['schema_version'] ?? null) === 2) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private function insertTemplateVersion(int $templateId, int $version, string $status, array $schema): int
@@ -1234,6 +1483,10 @@ final class Repository
             'compiled_plan' => 'compiled_plan_json',
             'progress' => 'progress_json',
             'result' => 'result_json',
+            'temporary_output_path' => 'temporary_output_path',
+            'worker_process_token' => 'worker_process_token',
+            'owner_pid' => 'owner_pid',
+            'owner_process_token' => 'owner_process_token',
             'error_text' => 'error_text',
             'worker_pid' => 'worker_pid',
             'started_at' => 'started_at',
@@ -1267,12 +1520,17 @@ final class Repository
             return $this->getJob($jobId) ?? [];
         }
 
-        $statement = $this->pdo->prepare(
-            'UPDATE jobs SET ' . implode(', ', $assignments) . ' WHERE id = :id'
-        );
+        $statusGuard = isset($fields['status']) && $fields['status'] !== 'deleting'
+            ? " AND status <> 'deleting'"
+            : '';
+        $statement = $this->pdo->prepare('UPDATE jobs SET ' . implode(', ', $assignments) . ' WHERE id = :id' . $statusGuard);
         $statement->execute($params);
 
-        return $this->getJob($jobId) ?? [];
+        $job = $this->getJob($jobId);
+        if ($statusGuard !== '' && ($job['status'] ?? null) === 'deleting') {
+            throw new \RuntimeException('Job deletion is pending');
+        }
+        return $job ?? [];
     }
 
     private function buildBatchAggregate(array $jobs): array

@@ -93,20 +93,31 @@ function assetVersionBatch(string $relativePath): string
                         <div class="field-action-row">
                             <input type="text" name="output_folder" list="outputRoots" placeholder="/DataVolume/serien" required>
                             <button type="button" class="ghost-button" data-action="choose-output-folder" data-target="batch">Wählen</button>
-                            <button type="button" class="ghost-button" id="applyOutputFolderToAllBtn">Auf alle anwenden</button>
                         </div>
+                    </label>
+                    <label class="inline-check batch-inline-check">
+                        <input type="checkbox" name="overwrite" id="batchOverwriteInput">
+                        <span>Bestehende Dateien bei Konflikt überschreiben</span>
                     </label>
                     <label>
                         Batch-Label
                         <input type="text" name="label" placeholder="Optional">
                     </label>
                     <label>
+                        Titel-Schema
+                        <div class="field-action-row">
+                            <input type="text" name="title_pattern" id="batchTitlePattern" placeholder="Hochzeit - Grundlsee - {Nr}">
+                            <button type="button" class="ghost-button" id="applyTitlePatternBtn">Auf Liste anwenden</button>
+                        </div>
+                        <span class="field-hint"><code>{Nr}</code> beginnt bei 01 und erweitert sich ab 100 automatisch.</span>
+                    </label>
+                    <label>
                         Template
                         <select name="template_id" id="batchTemplateSelect"></select>
                     </label>
                     <label>
-                        Variante
-                        <input type="text" name="variant" placeholder="high / low / series1">
+                        Profil
+                        <select name="profile_id" id="batchProfileSelect"></select>
                     </label>
                 </div>
                 <div class="button-row">
@@ -122,16 +133,14 @@ function assetVersionBatch(string $relativePath): string
                     <tr>
                         <th>Aktiv</th>
                         <th>Datei</th>
-                        <th>Quellpfad</th>
                         <th>Titel</th>
                         <th></th>
                         <th>Zieldatei</th>
-                        <th>Ausgabeordner</th>
                         <th>Hinweise</th>
                     </tr>
                     </thead>
                     <tbody>
-                    <tr><td colspan="8" class="empty-row">Noch keine Batch-Vorschau geladen.</td></tr>
+                    <tr><td colspan="6" class="empty-row">Noch keine Batch-Vorschau geladen.</td></tr>
                     </tbody>
                 </table>
             </div>

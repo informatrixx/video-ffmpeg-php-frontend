@@ -17,6 +17,10 @@ final class TemplateEngine
     {
         $this->validateSchema($schema);
 
+        if (($schema['schema_version'] ?? null) === 2) {
+            return $this->compileV2($analysis, $schema, $variant, $overrides);
+        }
+
         $legacy = is_array($schema['legacy_decisions'] ?? null) ? $schema['legacy_decisions'] : [];
         $rules = $this->sortedRules($schema['rules'] ?? []);
         $variant = $variant ?: $this->defaultVariant($legacy);
@@ -99,6 +103,11 @@ final class TemplateEngine
 
     public function validateSchema(array $schema): void
     {
+        if (($schema['schema_version'] ?? null) === 2) {
+            $this->validateV2Schema($schema);
+            return;
+        }
+
         if (($schema['schema_version'] ?? null) !== 1) {
             throw new \RuntimeException('Unsupported template schema_version');
         }
@@ -140,49 +149,198 @@ final class TemplateEngine
 
     public function buildDefaultSchema(): array
     {
-        $legacy = json_decode((string) file_get_contents(APP_ROOT . 'config/decision_template.json'), true);
-        if (!is_array($legacy)) {
-            throw new \RuntimeException('Invalid legacy decision template');
-        }
-
         return [
-            'schema_version' => 1,
-            'name' => 'Legacy Default',
-            'description' => 'Bootstrapped from the legacy decision template with generic rules and a sample dual-output audio rule.',
-            'naming' => [
-                'audio' => $legacy['audio']['autoNaming'] ?? '',
-                'subtitle' => $legacy['subtitles']['autoNaming'] ?? '',
-            ],
-            'legacy_decisions' => $legacy,
-            'rules' => [
-                [
-                    'id' => 'german-ac3-dual-output',
-                    'scope' => 'audio',
-                    'priority' => 100,
-                    'replace_default' => true,
-                    'match' => [
-                        'language_in' => ['ger', 'deu'],
-                        'codec_in' => ['ac3'],
+            'schema_version' => 2,
+            'name' => 'Basis',
+            'description' => 'Neue visuelle Basisvorlage ohne Legacy-Regeln.',
+            'default_profile_id' => 'standard',
+            'profiles' => [[
+                'id' => 'standard',
+                'name' => 'Standard',
+                'description' => 'HEVC plus deutsche AC3/E-AC-3 Copy- und Loudnorm-Ausgabe.',
+                'job' => [
+                    'title' => '{{source_title_or_base_name}}',
+                    'output_file' => '{{source_base_name}}.mkv',
+                ],
+                'rules' => [
+                    [
+                        'id' => 'video-default', 'name' => 'Video Standard', 'scope' => 'video',
+                        'match' => [], 'effect' => 'replace',
+                        'outputs' => [[
+                            'action' => 'encode', 'codec' => 'libx265', 'mode' => 'crf', 'mode_value' => 23,
+                            'preset' => 'slow', 'crop' => 'auto', 'resize' => '0', 'nlmeans' => '0',
+                        ]],
                     ],
-                    'outputs' => [
-                        [
-                            'action' => 'copy',
-                            'title' => '{{lang_human}} ({{codec_uc}})',
+                    [
+                        'id' => 'german-ac3-eac3-dual', 'name' => 'Deutsch AC3/E-AC-3 sichern und normalisieren', 'scope' => 'audio',
+                        'match' => ['language_in' => ['ger', 'deu'], 'codec_in' => ['ac3', 'eac3']], 'effect' => 'replace',
+                        'outputs' => [
+                            ['action' => 'copy', 'title' => '{{lang_human}} ({{source_channels_label}})'],
+                            ['action' => 'encode', 'codec' => 'libfdk_aac', 'profile' => 'aac_low', 'bitrate' => '256k', 'samplerate' => 48000, 'channels' => 2, 'loudnorm' => 'ebur128', 'title' => '{{lang_human}} (AAC, Loudnorm)'],
                         ],
-                        [
-                            'action' => 'encode',
-                            'codec' => 'libfdk_aac',
-                            'profile' => 'main',
-                            'bitrate' => '256k',
-                            'samplerate' => 48000,
-                            'channels' => 2,
-                            'loudnorm' => 'ebur128',
-                            'title' => '{{lang_human}} (AAC, Loudnorm)',
-                        ],
+                    ],
+                    [
+                        'id' => 'audio-default', 'name' => 'Audio unverändert übernehmen', 'scope' => 'audio',
+                        'match' => [], 'effect' => 'replace',
+                        'outputs' => [['action' => 'copy', 'title' => '{{lang_human}} ({{source_channels_label}})']],
+                    ],
+                    [
+                        'id' => 'subtitle-de-en', 'name' => 'Deutsche und englische Untertitel', 'scope' => 'subtitle',
+                        'match' => ['language_in' => ['ger', 'deu', 'eng']], 'effect' => 'replace',
+                        'outputs' => [['action' => 'copy', 'title' => '{{source_title_or_language}}']],
                     ],
                 ],
-            ],
+            ]],
         ];
+    }
+
+    public function simulate(array $analysis, array $schema, ?string $profileId = null, array $overrides = []): array
+    {
+        $plan = $this->compile($analysis, $schema, $profileId, $overrides);
+        $trace = [];
+        if (($schema['schema_version'] ?? null) === 2) {
+            $profile = $this->selectV2Profile($schema, $profileId);
+            foreach (['video', 'audio', 'subtitle'] as $scope) {
+                foreach (($analysis['streams'][$scope] ?? []) as $stream) {
+                    $match = $this->firstMatchingV2Rule($profile['rules'] ?? [], $scope, $analysis, $stream);
+                    $trace[] = [
+                        'scope' => $scope,
+                        'stream_index' => $stream['stream_index'] ?? null,
+                        'label' => $this->streamTraceLabel($stream, $scope),
+                        'rule_id' => $match['id'] ?? null,
+                        'rule_name' => $match['name'] ?? null,
+                        'effect' => $match['effect'] ?? 'none',
+                    ];
+                }
+            }
+        }
+
+        return ['plan' => $plan, 'trace' => $trace];
+    }
+
+    private function validateV2Schema(array $schema): void
+    {
+        if (!is_string($schema['name'] ?? null) || trim((string) $schema['name']) === '') {
+            throw new \RuntimeException('Template schema requires a non-empty name');
+        }
+        if (!is_array($schema['profiles'] ?? null) || $schema['profiles'] === []) {
+            throw new \RuntimeException('V2 templates require at least one profile');
+        }
+
+        $ids = [];
+        foreach ($schema['profiles'] as $profile) {
+            if (!is_array($profile) || !is_string($profile['id'] ?? null) || trim((string) $profile['id']) === '') {
+                throw new \RuntimeException('Each profile requires an id');
+            }
+            $id = (string) $profile['id'];
+            if (isset($ids[$id])) {
+                throw new \RuntimeException('Profile ids must be unique');
+            }
+            $ids[$id] = true;
+            if (!is_string($profile['name'] ?? null) || trim((string) $profile['name']) === '') {
+                throw new \RuntimeException('Each profile requires a name');
+            }
+            if (!is_array($profile['rules'] ?? null)) {
+                throw new \RuntimeException('Profile rules must be an array');
+            }
+            foreach ($profile['rules'] as $rule) {
+                if (!is_array($rule) || !in_array($rule['scope'] ?? null, ['job', 'video', 'audio', 'subtitle'], true)) {
+                    throw new \RuntimeException('Each V2 rule requires a supported scope');
+                }
+                if (!is_array($rule['match'] ?? [])) {
+                    throw new \RuntimeException('Rule matches must be objects');
+                }
+                if (($rule['scope'] ?? null) === 'job') {
+                    if (!is_array($rule['job'] ?? null) || $rule['job'] === []) {
+                        throw new \RuntimeException('Job rules require a job payload');
+                    }
+                    continue;
+                }
+                if (!in_array($rule['effect'] ?? 'replace', ['replace', 'skip'], true)) {
+                    throw new \RuntimeException('Unsupported V2 rule effect');
+                }
+                if (($rule['effect'] ?? 'replace') !== 'skip' && (!is_array($rule['outputs'] ?? null) || $rule['outputs'] === [])) {
+                    throw new \RuntimeException('Stream rules require outputs');
+                }
+            }
+        }
+        if (!isset($ids[(string) ($schema['default_profile_id'] ?? '')])) {
+            throw new \RuntimeException('Template default_profile_id must reference a profile');
+        }
+    }
+
+    private function compileV2(array $analysis, array $schema, ?string $profileId, array $overrides): array
+    {
+        $profile = $this->selectV2Profile($schema, $profileId);
+        $job = [
+            'title' => (string) (($analysis['info']['title'] ?? null) ?: ($analysis['base_name'] ?? '')),
+            'output_file' => (string) ($analysis['base_name'] ?? 'output') . '.mkv',
+            'output_folder' => rtrim(dirname((string) ($analysis['file'] ?? '')), '/'),
+        ];
+        foreach ((array) ($profile['job'] ?? []) as $field => $value) {
+            if (in_array($field, ['title', 'output_file', 'output_folder'], true) && is_string($value)) {
+                $job[$field] = $this->renderJobTemplate($value, $analysis, $job);
+            }
+        }
+        foreach (($profile['rules'] ?? []) as $rule) {
+            if (($rule['scope'] ?? null) !== 'job' || !$this->matchesRule($rule['match'] ?? [], $analysis, null)) {
+                continue;
+            }
+            foreach ((array) ($rule['job'] ?? []) as $field => $value) {
+                if (in_array($field, ['title', 'output_file', 'output_folder'], true) && is_string($value)) {
+                    $job[$field] = $this->renderJobTemplate($value, $analysis, $job);
+                }
+            }
+        }
+        foreach (['title', 'output_file', 'output_folder'] as $field) {
+            if (isset($overrides[$field]) && trim((string) $overrides[$field]) !== '') {
+                $job[$field] = $field === 'output_folder' ? rtrim((string) $overrides[$field], '/') : (string) $overrides[$field];
+            }
+        }
+
+        $plan = ['schema_version' => 2, 'template_name' => (string) $schema['name'], 'profile' => ['id' => $profile['id'], 'name' => $profile['name']], 'source' => ['path' => $analysis['file'], 'type' => $analysis['type']], 'job' => $job, 'video_outputs' => [], 'audio_outputs' => [], 'subtitle_outputs' => []];
+        foreach (['video', 'audio', 'subtitle'] as $scope) {
+            foreach (($analysis['streams'][$scope] ?? []) as $stream) {
+                $rule = $this->firstMatchingV2Rule($profile['rules'] ?? [], $scope, $analysis, $stream);
+                if ($rule === null || ($rule['effect'] ?? 'replace') === 'skip') {
+                    continue;
+                }
+                foreach (($rule['outputs'] ?? []) as $output) {
+                    if (!is_array($output)) { continue; }
+                    $plan[$scope . '_outputs'][] = match ($scope) {
+                        'video' => $this->compileRuleVideoOutput($stream, $output),
+                        'audio' => $this->compileRuleAudioOutput($stream, $output),
+                        'subtitle' => $this->compileRuleSubtitleOutput($stream, $output),
+                    };
+                }
+            }
+        }
+        return $plan;
+    }
+
+    private function selectV2Profile(array $schema, ?string $profileId): array
+    {
+        $wanted = trim((string) ($profileId ?: ($schema['default_profile_id'] ?? '')));
+        foreach ($schema['profiles'] as $profile) {
+            if (($profile['id'] ?? null) === $wanted) { return $profile; }
+        }
+        throw new \RuntimeException('Template profile not found');
+    }
+
+    private function firstMatchingV2Rule(array $rules, string $scope, array $analysis, array $stream): ?array
+    {
+        foreach ($rules as $rule) {
+            if (($rule['scope'] ?? null) === $scope && $this->matchesRule($rule['match'] ?? [], $analysis, $stream)) { return $rule; }
+        }
+        return null;
+    }
+
+    private function streamTraceLabel(array $stream, string $scope): string
+    {
+        return match ($scope) {
+            'video' => ($stream['codec']['name_uc'] ?? 'Video') . ' ' . ($stream['width'] ?? 0) . 'x' . ($stream['height'] ?? 0),
+            default => trim((string) (($stream['language']['human'] ?? '') . ' ' . ($stream['codec']['name_uc'] ?? ''))),
+        };
     }
 
     private function sortedRules(array $rules): array
@@ -364,6 +522,8 @@ final class TemplateEngine
             'mode' => (string) ($ruleOutput['mode'] ?? 'crf'),
             'mode_value' => $ruleOutput['mode_value'] ?? 23,
             'preset' => $ruleOutput['preset'] ?? 'slow',
+            'profile' => $ruleOutput['profile'] ?? '',
+            'tune' => $ruleOutput['tune'] ?? '',
             'crop' => $ruleOutput['crop'] ?? 'auto',
             'resize' => $ruleOutput['resize'] ?? '0',
             'nlmeans' => $ruleOutput['nlmeans'] ?? '0',
@@ -466,6 +626,8 @@ final class TemplateEngine
         return trim(strtr($template, [
             '{{title}}' => $title,
             '{{job_title}}' => $title,
+            '{{source_title}}' => (string) ($analysis['info']['title'] ?? ''),
+            '{{source_title_or_base_name}}' => (string) (($analysis['info']['title'] ?? null) ?: $baseName),
             '{{source_file_name}}' => $fileName,
             '{{source_base_name}}' => $baseName,
             '{{source_extension}}' => $extension,
@@ -636,8 +798,16 @@ final class TemplateEngine
             '{{lang_human}}' => (string) ($stream['language']['human'] ?? ''),
             '{{codec}}' => (string) ($stream['codec']['name'] ?? ''),
             '{{codec_uc}}' => (string) ($stream['codec']['name_uc'] ?? ''),
+            '{{source_codec}}' => $codec,
+            '{{source_codec_uc}}' => $codecUpper,
+            '{{output_codec}}' => (string) ($output['codec'] ?? $codec),
+            '{{output_codec_uc}}' => strtoupper((string) ($output['codec'] ?? $codec)),
             '{{channels}}' => $channels,
             '{{channels_label}}' => $channelLabel,
+            '{{source_channels}}' => (string) ($stream['channels']['count'] ?? ''),
+            '{{source_channels_label}}' => (string) ($stream['channels']['layout'] ?? $channelLabel),
+            '{{source_title}}' => $title,
+            '{{source_title_or_language}}' => $title !== '' ? $title : $languageHuman,
             '{{loudnorm_suffix}}' => $loudnormSuffix,
             '{{forced_suffix}}' => $forcedSuffix,
         ];

@@ -186,14 +186,17 @@ final class PathService
         return $fileName;
     }
 
-    public function resolveOutputPath(string $folder, string $fileName): array
+    public function resolveOutputPath(string $folder, string $fileName, ?string $strategy = null): array
     {
         $folder = $this->assertOutputFolder($folder);
         $fileName = $this->normalizeOutputFileName($fileName);
         $candidate = $folder . '/' . $fileName;
-        $strategy = $this->config->outputFileExistsStrategy();
+        $strategy = strtolower((string) $strategy);
+        if (!in_array($strategy, ['move', 'overwrite', 'error'], true)) {
+            $strategy = $this->config->outputFileExistsStrategy();
+        }
 
-        if (!file_exists($candidate) || $strategy === 'overwrite') {
+        if ($strategy === 'overwrite') {
             return [
                 'folder' => $folder,
                 'file_name' => $fileName,
@@ -201,18 +204,10 @@ final class PathService
             ];
         }
 
-        if ($strategy === 'error') {
-            throw new \RuntimeException("Output file already exists: {$candidate}");
-        }
-
-        $baseName = pathinfo($fileName, PATHINFO_FILENAME);
-        $extension = pathinfo($fileName, PATHINFO_EXTENSION);
-
-        for ($counter = 1; $counter <= 1000; $counter++) {
-            $suffix = sprintf('-%03d', $counter);
-            $nextFileName = $baseName . $suffix . ($extension !== '' ? '.' . $extension : '');
+        foreach ($this->outputNames($fileName, $strategy) as $nextFileName) {
             $nextPath = $folder . '/' . $nextFileName;
-            if (!file_exists($nextPath)) {
+            clearstatcache(true, $nextPath);
+            if (!file_exists($nextPath) && !is_link($nextPath)) {
                 return [
                     'folder' => $folder,
                     'file_name' => $nextFileName,
@@ -221,7 +216,228 @@ final class PathService
             }
         }
 
+        if ($strategy === 'error') {
+            throw new \RuntimeException("Output file already exists: {$candidate}");
+        }
         throw new \RuntimeException("Unable to resolve unique output file name for {$candidate}");
+    }
+
+    public function assertOutputIsNotInput(string $outputPath, array $inputPaths): void
+    {
+        clearstatcache(true);
+        $canonicalOutput = realpath($outputPath);
+        $outputStat = $canonicalOutput !== false ? @stat($canonicalOutput) : false;
+
+        foreach ($inputPaths as $inputPath) {
+            $canonicalInput = realpath($inputPath);
+            $inputStat = $canonicalInput !== false ? @stat($canonicalInput) : false;
+            if ($outputPath === $inputPath
+                || ($canonicalOutput !== false && $canonicalOutput === $canonicalInput)
+                || ($outputStat !== false && $inputStat !== false
+                    && $outputStat['dev'] === $inputStat['dev'] && $outputStat['ino'] === $inputStat['ino'])
+            ) {
+                throw new \RuntimeException("Output file matches an input file: {$outputPath}");
+            }
+        }
+    }
+
+    public function assertHardlinkPublicationSupported(string $folder): void
+    {
+        $folder = $this->assertWritableOutputFolder($folder);
+        $probe = $folder . '/.quma.link-probe.' . bin2hex(random_bytes(12));
+        $file = @fopen($probe, 'xb');
+        if ($file === false) {
+            throw new \RuntimeException("Could not create an output probe in: {$folder}");
+        }
+        fclose($file);
+
+        try {
+            if (!function_exists('link') || !@link($probe, $probe . '.link')) {
+                throw new \RuntimeException("Output folder must support hard links for move/error: {$folder}");
+            }
+            @unlink($probe . '.link');
+        } finally {
+            @unlink($probe);
+        }
+    }
+
+    public function discardTemporaryVideoOutput(array $job): bool
+    {
+        $path = $job['temporary_output_path'] ?? null;
+        if ($path === null) {
+            return true;
+        }
+        $prefix = '.quma.' . (preg_replace('/[^A-Za-z0-9._-]/', '-', $job['id']) ?? '') . '.';
+        $name = basename($path);
+        $folder = dirname($path);
+        clearstatcache(true);
+        if ($folder !== rtrim($job['output_folder'], '/')
+            || !str_starts_with($name, $prefix)
+            || preg_match('/^[a-f0-9]{12}\..+$/D', substr($name, strlen($prefix))) !== 1
+            || !$this->isWithinRoots($folder, $this->config->outputRoots())
+        ) {
+            return false;
+        }
+        if (!is_dir($folder)) {
+            return false;
+        }
+        if (realpath($folder) !== $folder || is_link($path)) {
+            return false;
+        }
+        $lockPath = $path . '.lock';
+        $stagingPath = $path . '.publish';
+        if (!file_exists($lockPath) && !is_link($lockPath)) {
+            return !file_exists($path) && !file_exists($stagingPath) && !is_link($stagingPath);
+        }
+        if (is_link($lockPath) || !is_file($lockPath)) {
+            return false;
+        }
+        $lock = @fopen($lockPath, 'r+b');
+        if ($lock === false) {
+            return false;
+        }
+        try {
+            if (!flock($lock, LOCK_EX | LOCK_NB)) {
+                return false;
+            }
+            clearstatcache(true);
+            $openLock = fstat($lock);
+            $currentLock = @lstat($lockPath);
+            if ($openLock === false || $currentLock === false
+                || $openLock['dev'] !== $currentLock['dev'] || $openLock['ino'] !== $currentLock['ino']
+            ) {
+                return false;
+            }
+            $stagingIdentity = $this->outputFileIdentity($stagingPath);
+            if (is_link($stagingPath) || (file_exists($stagingPath)
+                && ($stagingIdentity === null || $stagingIdentity !== $this->outputFileIdentity($path)
+                    || !@unlink($stagingPath)))
+            ) {
+                return false;
+            }
+            if (is_link($path) || (file_exists($path) && (!is_file($path) || !@unlink($path)))) {
+                return false;
+            }
+            return @unlink($lockPath);
+        } finally {
+            fclose($lock);
+        }
+    }
+
+    public function finalizeVideoOutput(
+        string $temporaryPath,
+        string $finalPath,
+        string $strategy,
+        array $inputPaths,
+        ?callable $recordPublication = null
+    ): string
+    {
+        clearstatcache(true);
+        $identity = $this->outputFileIdentity($temporaryPath);
+        if (dirname($temporaryPath) !== dirname($finalPath) || $temporaryPath === $finalPath
+            || $identity === null
+        ) {
+            throw new \RuntimeException("Invalid temporary output file: {$temporaryPath}");
+        }
+
+        if ($strategy === 'overwrite') {
+            $this->assertOutputIsNotInput($finalPath, $inputPaths);
+            $renameSource = $temporaryPath;
+            // Rename a second name when possible so the original inode remains pinned.
+            if ($recordPublication !== null && function_exists('link') && @link($temporaryPath, $temporaryPath . '.publish')) {
+                $renameSource .= '.publish';
+            }
+            if ($recordPublication !== null) {
+                $recordPublication($finalPath, $identity);
+            }
+            if (!@rename($renameSource, $finalPath)) {
+                throw new \RuntimeException("Failed to replace output file: {$finalPath}");
+            }
+            return $finalPath;
+        }
+
+        foreach ($this->outputNames(basename($finalPath), $strategy) as $fileName) {
+            $candidate = dirname($finalPath) . '/' . $fileName;
+            $this->assertOutputIsNotInput($candidate, $inputPaths);
+            if ($recordPublication !== null) {
+                $recordPublication($candidate, $identity);
+            }
+            // link() publishes the completed file only if the destination is free.
+            if (@link($temporaryPath, $candidate)) {
+                // The worker retains this link until the completed status is committed.
+                if ($recordPublication === null) {
+                    @unlink($temporaryPath);
+                }
+                return $candidate;
+            }
+            clearstatcache(true, $candidate);
+            if (!file_exists($candidate) && !is_link($candidate)) {
+                throw new \RuntimeException("Failed to publish output file: {$candidate}");
+            }
+        }
+
+        if ($strategy === 'error') {
+            throw new \RuntimeException("Final output file already exists: {$finalPath}");
+        }
+        throw new \RuntimeException("Unable to resolve unique output file name for {$finalPath}");
+    }
+
+    public function outputFileIdentity(string $path): ?array
+    {
+        clearstatcache(true, $path);
+        $stat = @lstat($path);
+        if ($stat === false || ($stat['mode'] & 0170000) !== 0100000) {
+            return null;
+        }
+
+        return [
+            'dev' => $stat['dev'],
+            'ino' => $stat['ino'],
+        ];
+    }
+
+    public function recoveredPublication(array $job): ?array
+    {
+        $result = $job['result'] ?? [];
+        $publication = $result['pending_publication'] ?? null;
+        $temporaryPath = $job['temporary_output_path'] ?? null;
+        if ($publication === null || $temporaryPath === null || $temporaryPath !== $publication['temporary_path']) {
+            return null;
+        }
+
+        $target = $publication['target'];
+        if (dirname($target) !== dirname($temporaryPath) || $target === $temporaryPath) {
+            return null;
+        }
+
+        // Older entries also recorded size and mtime, which can change in place.
+        $identity = [
+            'dev' => $publication['identity']['dev'],
+            'ino' => $publication['identity']['ino'],
+        ];
+        $targetIdentity = $this->outputFileIdentity($target);
+        $temporaryIdentity = $this->outputFileIdentity($temporaryPath);
+        if ($targetIdentity !== $identity || $temporaryIdentity !== $identity) {
+            unset($result['pending_publication']);
+            $result['publication_conflict'] = $target;
+            return $result;
+        }
+
+        unset($result['pending_publication']);
+        $result['output_path'] = $result['final_output_path'] = $target;
+        return $result;
+    }
+
+    private function outputNames(string $fileName, string $strategy): \Generator
+    {
+        yield $fileName;
+        if ($strategy === 'move') {
+            $baseName = pathinfo($fileName, PATHINFO_FILENAME);
+            $extension = pathinfo($fileName, PATHINFO_EXTENSION);
+            for ($counter = 1; $counter <= 1000; $counter++) {
+                yield $baseName . sprintf('-%03d', $counter) . ($extension !== '' ? '.' . $extension : '');
+            }
+        }
     }
 
     public function isWithinRoots(string $path, array $roots): bool
@@ -275,7 +491,7 @@ final class PathService
         }
 
         foreach ($iterator as $item) {
-            if (!$item->isFile()) {
+            if (!$item->isFile() || str_starts_with($item->getFilename(), '.quma.')) {
                 continue;
             }
 

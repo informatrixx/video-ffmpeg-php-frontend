@@ -99,7 +99,7 @@ final class Runtime
     public function repository(): Repository
     {
         if ($this->repository === null) {
-            $this->repository = new Repository($this->database()->connection(), $this->templateEngine());
+            $this->repository = new Repository($this->database()->connection(), $this->templateEngine(), $this->paths());
         }
 
         return $this->repository;
