@@ -422,7 +422,8 @@ function testCrashAfterPublication(Config $config, string $root): void
 
 function testDeleteConflictedOutputs(Config $config, PathService $paths, string $root): void
 {
-    $repository = new Repository((new Database($config))->connection(), new TemplateEngine($config), $paths);
+    $pdo = (new Database($config))->connection();
+    $repository = new Repository($pdo, new TemplateEngine($config), $paths);
     $payload = [
         'source_path' => "{$root}/deletion-source.mkv",
         'output_folder' => $root,
@@ -433,8 +434,17 @@ function testDeleteConflictedOutputs(Config $config, PathService $paths, string 
     file_put_contents($target, 'foreign output');
 
     foreach ([false, true] as $isBatch) {
-        $batch = $isBatch ? $repository->createBatch('Deletion test', $root, false, $root, null, null, [$payload]) : null;
-        $job = $isBatch ? $batch['jobs'][0] : $repository->createJob($payload);
+        $batch = $isBatch ? $repository->createBatch('Deletion test', $root, false, $root, null, null, [$payload, $payload]) : null;
+        $job = $isBatch ? $batch['jobs'][1] : $repository->createJob($payload);
+        $firstPath = null;
+        if ($isBatch) {
+            $firstId = $batch['jobs'][0]['id'];
+            $firstPath = "{$root}/.quma.{$firstId}.123456789abc.mkv";
+            file_put_contents($firstPath, 'first completed encode');
+            touch($firstPath . '.lock');
+            $repository->updateJob($firstId, ['temporary_output_path' => $firstPath]);
+            $repository->markJobFailed($firstId, 'Publication conflict', ['publication_conflict' => $target]);
+        }
         $id = $job['id'];
         $temporary = "{$root}/.quma.{$id}.123456789abc.mkv";
         $lockPath = $temporary . '.lock';
@@ -455,22 +465,37 @@ function testDeleteConflictedOutputs(Config $config, PathService $paths, string 
             : fn () => $repository->deleteJob($id);
         try {
             expectFailure($delete, 'Cannot safely remove temporary output');
+            check($repository->getJob($id)['status'] === 'deleting', 'Blocked deletion lost its recorded intent');
+            expectFailure(fn () => $repository->performJobAction($id, 'resume'), 'Job deletion is pending');
+            check($repository->acquireNextRunnableJob() === null, 'Worker could claim a deletion-pending job');
             check($repository->getJob($id)['temporary_output_path'] === $temporary, 'Deletion lost the locked attempt');
             check(file_get_contents($temporary) === 'completed encode', 'Deletion touched the locked encode');
             check(is_file($temporary . '.publish'), 'Deletion touched the locked staging link');
             if ($isBatch) {
-                check($repository->getBatch($batch['id']) !== null, 'Batch disappeared after failed cleanup');
+                $held = $repository->getBatch($batch['id']);
+                check($held['status'] === 'deleting', 'Batch deletion was not visible');
+                check($repository->getBatchSummary($batch['id'])['status'] === 'deleting', 'Batch snapshot hid the pending deletion');
+                check($held['jobs'][0]['status'] === 'deleting' && !file_exists($firstPath), 'First encode was removed without recording deletion');
             }
         } finally {
             fclose($lock);
         }
 
+        $pdo->exec("CREATE TEMP TRIGGER fail_job_delete BEFORE DELETE ON jobs BEGIN SELECT RAISE(ABORT, 'injected database error'); END");
+        try {
+            expectFailure($delete, 'injected database error');
+            check($repository->getJob($id)['status'] === 'deleting', 'Database failure rolled back the deletion intent');
+            check(glob("{$temporary}*") === [], 'Database fault did not occur after file cleanup');
+        } finally {
+            $pdo->exec('DROP TRIGGER fail_job_delete');
+        }
         $delete();
         check($repository->getJob($id) === null, 'Job remained after cleanup');
         check(glob("{$temporary}*") === [], 'Deletion left temporary output or sidecars');
         check(file_get_contents($target) === 'foreign output', 'Deletion touched the published target');
         if ($isBatch) {
             check($repository->getBatch($batch['id']) === null, 'Batch remained after cleanup');
+            check(glob("{$firstPath}*") === [], 'First attempt left temporary files behind');
         }
     }
 }
@@ -555,7 +580,11 @@ function testPausedOrphanRecovery(Config $config, string $root): void
             check(App\ProcessIdentity::read($encoder)['alive'] ?? false, 'Encoder did not survive its PHP worker');
             $worker = $startWorker();
             $repository->performJobAction($id, $action);
-            waitForReviewTest(fn () => $read()['status'] === $expected, "Recovery did not honor {$action}");
+            waitForReviewTest(function () use ($read, $expected, $action): bool {
+                $current = $read();
+                check($current['status'] !== 'failed', "Recovery {$action} failed: " . ($current['error_text'] ?? 'unknown error') . ' ' . json_encode($current['result']));
+                return $current['status'] === $expected;
+            }, "Recovery did not honor {$action}", 20.0);
             check(!file_exists($temporary) && !file_exists($temporary . '.lock'), 'Orphan attempt was not cleaned up');
             check(is_file("{$root}/{$target}") === ($action === 'resume'), 'Recovered job published the wrong output');
         } finally {

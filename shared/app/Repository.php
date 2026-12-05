@@ -626,11 +626,11 @@ final class Repository
 
     public function deleteJob(string $jobId): void
     {
+        $this->requestDeletion(fn () => array_filter([$this->getJob($jobId)]));
         $this->pdo->exec('BEGIN IMMEDIATE');
         try {
             $job = $this->getJob($jobId);
             if ($job !== null) {
-                $this->assertJobCanBeDeleted($job);
                 $this->discardJobOutputForDeletion($job);
                 $statement = $this->pdo->prepare('DELETE FROM jobs WHERE id = :id');
                 $statement->execute(['id' => $jobId]);
@@ -678,6 +678,10 @@ final class Repository
         $job = $this->getJob($jobId);
         if ($job === null) {
             throw new \RuntimeException('Job not found');
+        }
+
+        if ($job['status'] === 'deleting' && $action !== 'delete') {
+            throw new \RuntimeException('Job deletion is pending');
         }
 
         return match ($action) {
@@ -844,13 +848,11 @@ final class Repository
 
     public function deleteBatch(int $batchId): void
     {
+        $this->requestDeletion(fn () => $this->getBatch($batchId)['jobs'] ?? []);
         $this->pdo->exec('BEGIN IMMEDIATE');
         try {
             $batch = $this->getBatch($batchId);
             if ($batch !== null) {
-                foreach ($batch['jobs'] as $job) {
-                    $this->assertJobCanBeDeleted($job);
-                }
                 foreach ($batch['jobs'] as $job) {
                     $this->discardJobOutputForDeletion($job);
                 }
@@ -880,6 +882,29 @@ final class Repository
         ]);
     }
 
+    private function requestDeletion(callable $loadJobs): void
+    {
+        // Commit the intent before touching files. A rollback cannot undo unlink().
+        $this->pdo->exec('BEGIN IMMEDIATE');
+        try {
+            $jobs = $loadJobs();
+            foreach ($jobs as $job) {
+                $this->assertJobCanBeDeleted($job);
+            }
+            foreach ($jobs as $job) {
+                if ($job['status'] !== 'deleting') {
+                    $this->updateJobStatus($job['id'], 'deleting', 'Deletion requested', [
+                        'error_text' => 'Deletion pending. Repeat Delete if cleanup is interrupted.',
+                    ]);
+                }
+            }
+            $this->pdo->exec('COMMIT');
+        } catch (\Throwable $error) {
+            $this->pdo->exec('ROLLBACK');
+            throw $error;
+        }
+    }
+
     private function assertJobCanBeDeleted(array $job): void
     {
         if ($job['worker_pid'] !== null || $job['owner_pid'] !== null
@@ -892,7 +917,7 @@ final class Repository
     private function discardJobOutputForDeletion(array $job): void
     {
         if (!$this->paths->discardTemporaryVideoOutput($job)) {
-            throw new \RuntimeException('Cannot safely remove temporary output; deletion cancelled: ' . $job['temporary_output_path']);
+            throw new \RuntimeException('Cannot safely remove temporary output; deletion pending, retry Delete: ' . $job['temporary_output_path']);
         }
     }
 
@@ -1447,12 +1472,17 @@ final class Repository
             return $this->getJob($jobId) ?? [];
         }
 
-        $statement = $this->pdo->prepare(
-            'UPDATE jobs SET ' . implode(', ', $assignments) . ' WHERE id = :id'
-        );
+        $statusGuard = isset($fields['status']) && $fields['status'] !== 'deleting'
+            ? " AND status <> 'deleting'"
+            : '';
+        $statement = $this->pdo->prepare('UPDATE jobs SET ' . implode(', ', $assignments) . ' WHERE id = :id' . $statusGuard);
         $statement->execute($params);
 
-        return $this->getJob($jobId) ?? [];
+        $job = $this->getJob($jobId);
+        if ($statusGuard !== '' && ($job['status'] ?? null) === 'deleting') {
+            throw new \RuntimeException('Job deletion is pending');
+        }
+        return $job ?? [];
     }
 
     private function buildBatchAggregate(array $jobs): array
@@ -1466,6 +1496,8 @@ final class Repository
         $status = 'queued';
         if ($jobCount === 0) {
             $status = 'queued';
+        } elseif (($counts['deleting'] ?? 0) > 0) {
+            $status = 'deleting';
         } elseif (($counts['running'] ?? 0) > 0) {
             $status = 'running';
         } elseif (($counts['cancel_requested'] ?? 0) > 0) {
@@ -1599,6 +1631,8 @@ final class Repository
         $status = 'queued';
         if ($jobCount === 0) {
             $status = 'queued';
+        } elseif (($counts['deleting'] ?? 0) > 0) {
+            $status = 'deleting';
         } elseif (($counts['running'] ?? 0) > 0) {
             $status = 'running';
         } elseif (($counts['cancel_requested'] ?? 0) > 0) {

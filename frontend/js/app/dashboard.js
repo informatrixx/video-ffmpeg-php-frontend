@@ -1307,10 +1307,12 @@
             }));
             const actionCell = createElement('td');
             const actions = createElement('div', { className: 'job-actions' });
-            actions.appendChild(createButton('Batch abbrechen', { action: 'cancel' }));
-            actions.appendChild(createButton('Fehler neu starten', { action: 'retry_failed' }));
+            if (batch.status !== 'deleting') {
+                actions.appendChild(createButton('Batch abbrechen', { action: 'cancel' }));
+                actions.appendChild(createButton('Fehler neu starten', { action: 'retry_failed' }));
+            }
             if (!['running', 'cancel_requested'].includes(batch.status || '')) {
-                actions.appendChild(createButton('Batch löschen', { action: 'delete' }));
+                actions.appendChild(createButton(batch.status === 'deleting' ? 'Löschen fortsetzen' : 'Batch löschen', { action: 'delete' }));
             }
             actionCell.appendChild(actions);
             row.appendChild(actionCell);
@@ -2616,6 +2618,9 @@
     }
 
     function jobActionButtons(job) {
+        if (job.status === 'deleting') {
+            return [createQueueActionButton('delete', 'Löschen fortsetzen', { action: 'delete' })];
+        }
         const buttons = [];
         if (['queued', 'ready', 'paused'].includes(job.status)) {
             buttons.push(createQueueActionButton('move_up', 'Nach oben', { action: 'move_up' }));

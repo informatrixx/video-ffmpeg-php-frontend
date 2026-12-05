@@ -25,8 +25,9 @@ Output storage:
   are available, it keeps a reference to the output until the job is marked
   complete. Recovery reports an unverifiable publication as a conflict and
   retains any remaining temporary output for inspection.
-- Deleting a job or batch also removes its retained temporary output. If
-  cleanup is blocked, the job records are kept for another attempt.
+- Deleting a job or batch first records a `deleting` state, then removes
+  retained temporary output. If interrupted, choose Delete again to finish.
+  Some temporary files may already have been removed.
 - The worker tracks each temporary video and its lock in the job database.
   Recovery waits for an interrupted encoder to release the lock. A retry
   removes the previous temporary video before encoding again.
