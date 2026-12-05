@@ -161,6 +161,9 @@ final class Database
 
         $this->ensureColumn($pdo, 'jobs', 'progress_json', 'TEXT');
         $this->ensureColumn($pdo, 'jobs', 'temporary_output_path', 'TEXT');
+        $this->ensureColumn($pdo, 'jobs', 'owner_pid', 'INTEGER');
+        $this->ensureColumn($pdo, 'jobs', 'owner_process_token', 'TEXT');
+        $this->ensureColumn($pdo, 'jobs', 'worker_process_token', 'TEXT');
         $this->ensureColumn($pdo, 'jobs', 'worker_pid', 'INTEGER');
         $this->ensureColumn($pdo, 'jobs', 'started_at', 'TEXT');
         $this->ensureColumn($pdo, 'jobs', 'finished_at', 'TEXT');

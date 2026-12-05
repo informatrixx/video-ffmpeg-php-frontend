@@ -60,7 +60,8 @@ final class QueueWorker
     {
         $this->installSignalHandlers();
         $recover = fn (array $job): bool => $this->runtime->paths()->discardTemporaryVideoOutput($job);
-        $this->repository->recoverInterruptedJobs($recover);
+        $stopOrphan = fn (array $job): bool => $this->stopOrphanedProcess($job);
+        $this->repository->recoverInterruptedJobs($recover, $stopOrphan);
         $nextRecoveryAt = time() + 5;
         $this->reportState('idle', ['message' => 'Worker booted']);
 
@@ -82,7 +83,7 @@ final class QueueWorker
             }
 
             if (time() >= $nextRecoveryAt) {
-                $this->repository->recoverInterruptedJobs($recover);
+                $this->repository->recoverInterruptedJobs($recover, $stopOrphan);
                 $nextRecoveryAt = time() + 5;
             }
 
@@ -102,7 +103,7 @@ final class QueueWorker
         }
 
         if ($this->process !== null && $this->activeJob !== null) {
-            $this->terminateProcessGroup(SIGTERM);
+            $this->terminateProcessGroup($this->activePaused ? SIGKILL : SIGTERM);
             $this->repository->markJobCancelled($this->activeJob['id'], [
                 'command' => $this->activeCommand['command'] ?? [],
                 'output_path' => $this->activeCommand['output_path'] ?? null,
@@ -296,12 +297,13 @@ final class QueueWorker
     {
         if ($job['status'] === 'cancel_requested') {
             if ($this->cancelSentAt === null) {
-                $this->terminateProcessGroup(SIGTERM);
+                $signal = $this->activePaused ? SIGKILL : SIGTERM;
+                $this->terminateProcessGroup($signal);
                 $this->cancelSentAt = time();
                 $this->reportState('cancel_requested', ['job_id' => $job['id']]);
                 $this->repository->appendEvent($job['id'], 'control', [
-                    'message' => 'SIGTERM sent to worker process group',
-                    'signal' => 'SIGTERM',
+                    'message' => 'Cancellation signal sent to worker process group',
+                    'signal' => $signal === SIGKILL ? 'SIGKILL' : 'SIGTERM',
                 ]);
                 return;
             }
@@ -742,6 +744,43 @@ final class QueueWorker
         }
 
         @posix_kill(-$this->activePid, $signal);
+    }
+
+    private function stopOrphanedProcess(array $job): bool
+    {
+        $pid = (int) ($job['worker_pid'] ?? 0);
+        $process = ProcessIdentity::read($pid);
+        if ($process === null) {
+            return !ProcessIdentity::exists($pid);
+        }
+        if (!$process['alive']) {
+            return true;
+        }
+
+        $token = $job['worker_process_token'] ?? null;
+        if ($token !== null && $token !== $process['token']) {
+            return true;
+        }
+        if ($token === null) {
+            // Older jobs can prove encoder ownership through the inherited attempt lock.
+            if (!isset($job['temporary_output_path'])) {
+                return false;
+            }
+            clearstatcache(true);
+            $lock = @stat($job['temporary_output_path'] . '.lock');
+            $descriptor = @stat("/proc/{$pid}/fd/3");
+            if ($lock === false || $descriptor === false
+                || $lock['dev'] !== $descriptor['dev'] || $lock['ino'] !== $descriptor['ino']
+            ) {
+                return false;
+            }
+        }
+        if ($process['group'] === $pid && ProcessIdentity::read($pid) === $process) {
+            // An orphaned stopped encoder cannot handle SIGTERM or complete its output.
+            @posix_kill(-$pid, SIGKILL);
+        }
+
+        return false;
     }
 
     private function cleanupActiveProcess(bool $discardTemporaryOutput = false): void

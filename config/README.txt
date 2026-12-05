@@ -25,6 +25,12 @@ Output storage:
 - The worker tracks each temporary video and its lock in the job database.
   Recovery waits for an interrupted encoder to release the lock. A retry
   removes the previous temporary video before encoding again.
+- On Linux the worker uses /proc to identify the supervising process and its
+  encoder across restarts. Recovery stops verified orphaned encoder groups.
+  Resuming an interrupted job starts a fresh encode.
+- To check recovery and retry on an NFS mount with server-side locking, run
+  `QUMA_REVIEW_OUTPUT_ROOT=/path/to/nfs php tests/PullRequestReviewTest.php`
+  from the repository root as the worker user.
 
 ID
 Simple unique ID for the installation.

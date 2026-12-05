@@ -291,7 +291,7 @@ final class PathService
         if (is_link($lockPath) || !is_file($lockPath)) {
             return false;
         }
-        $lock = @fopen($lockPath, 'rb');
+        $lock = @fopen($lockPath, 'r+b');
         if ($lock === false) {
             return false;
         }

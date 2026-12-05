@@ -269,7 +269,114 @@ function testTemporaryOutputRecovery(Config $config, PathService $paths, string 
     check(array_filter($pathsFound, static fn (string $path): bool => str_starts_with(basename($path), '.quma.')) === [], 'Recursive scan included temporary output');
 }
 
-$root = sys_get_temp_dir() . '/quma-review-' . bin2hex(random_bytes(8));
+function waitForReviewTest(callable $condition, string $message, float $seconds = 10.0): void
+{
+    $deadline = microtime(true) + $seconds;
+    do {
+        if ($condition()) {
+            return;
+        }
+        usleep(20_000);
+    } while (microtime(true) < $deadline);
+    throw new RuntimeException($message);
+}
+
+function testPausedOrphanRecovery(Config $config, string $root): void
+{
+    $settings = $config->all();
+    $source = "{$root}/paused-source.mkv";
+    $ffmpeg = $config->ffmpegPath();
+    exec(
+        escapeshellarg($ffmpeg) . ' -v error -f lavfi -i color=s=32x32:r=10 -t 2 -c:v mpeg4 ' . escapeshellarg($source),
+        $unused,
+        $exitCode
+    );
+    check($exitCode === 0, 'Unable to create paused encoder fixture');
+    $wrapper = "{$root}/realtime-ffmpeg";
+    file_put_contents($wrapper, "#!/bin/sh\nexec " . escapeshellarg($ffmpeg) . ' -re "$@"' . "\n");
+    chmod($wrapper, 0700);
+    $settings['Binaries']['ffmpeg'] = $wrapper;
+    $settings['Runtime']['DatabaseDsn'] = "sqlite:{$root}/orphan.sqlite";
+    $settings['Runtime']['WorkerFeedbackFile'] = "{$root}/orphan-feedback.jsonl";
+    $settings['Runtime']['WorkerPollIntervalMs'] = 100;
+    $settings['Runtime']['WorkerIdleSleepMs'] = 250;
+    (new ReflectionProperty(Config::class, 'config'))->setValue($config, $settings);
+
+    $createRuntime = static function () use ($config): App\Runtime {
+        $runtime = App\Runtime::boot();
+        (new ReflectionProperty(App\Runtime::class, 'config'))->setValue($runtime, $config);
+        return $runtime;
+    };
+    $startWorker = static function () use ($createRuntime): int {
+        $pid = pcntl_fork();
+        check($pid !== -1, 'Unable to fork worker');
+        if ($pid === 0) {
+            try {
+                (new QueueWorker($createRuntime()))->run();
+                exit(0);
+            } catch (Throwable $error) {
+                fwrite(STDERR, $error->getMessage() . PHP_EOL);
+                exit(1);
+            }
+        }
+        return $pid;
+    };
+    $stopWorker = static function (int $pid, int $signal): void {
+        posix_kill($pid, $signal);
+        pcntl_waitpid($pid, $status);
+    };
+
+    $repository = $createRuntime()->repository();
+    foreach (['resume' => 'completed', 'cancel' => 'cancelled'] as $action => $expected) {
+        $target = "orphan-{$action}.mkv";
+        $job = $repository->createJob([
+            'source_path' => $source,
+            'output_folder' => $root,
+            'output_file' => $target,
+            'compiled_plan' => [
+                'video_outputs' => [['input_id' => 'primary', 'source_stream_index' => 0, 'codec' => 'copy']],
+                'options' => ['overwrite' => true],
+            ],
+        ]);
+        $id = $job['id'];
+        $read = fn () => $repository->getJob($id);
+        $encoder = null;
+        $worker = $startWorker();
+        try {
+            waitForReviewTest(fn () => $read()['worker_process_token'] !== null && is_file($read()['temporary_output_path']), 'Encoder did not start');
+            $encoder = $read()['worker_pid'];
+            $repository->performJobAction($id, 'pause');
+            waitForReviewTest(
+                fn () => ($read()['progress']['phase'] ?? null) === 'paused'
+                    && preg_match('/\) T /', (string) @file_get_contents("/proc/{$encoder}/stat")) === 1,
+                'Encoder did not stop'
+            );
+            $temporary = $read()['temporary_output_path'];
+            $repository->recoverInterruptedJobs(
+                static fn (): bool => throw new RuntimeException('Recovery tried to discard a live worker output'),
+                static fn (): bool => throw new RuntimeException('Recovery tried to stop a live worker encoder')
+            );
+            $stopWorker($worker, SIGKILL);
+            $worker = null;
+            check(App\ProcessIdentity::read($encoder)['alive'] ?? false, 'Encoder did not survive its PHP worker');
+            $worker = $startWorker();
+            $repository->performJobAction($id, $action);
+            waitForReviewTest(fn () => $read()['status'] === $expected, "Recovery did not honor {$action}");
+            check(!file_exists($temporary) && !file_exists($temporary . '.lock'), 'Orphan attempt was not cleaned up');
+            check(is_file("{$root}/{$target}") === ($action === 'resume'), 'Recovered job published the wrong output');
+        } finally {
+            if ($worker !== null) {
+                $stopWorker($worker, SIGTERM);
+            }
+            if ($encoder !== null && (App\ProcessIdentity::read($encoder)['alive'] ?? false)) {
+                posix_kill($encoder, SIGKILL);
+            }
+        }
+    }
+}
+
+$outputRoot = getenv('QUMA_REVIEW_OUTPUT_ROOT');
+$root = rtrim($outputRoot ?: sys_get_temp_dir(), '/') . '/quma-review-' . bin2hex(random_bytes(8));
 check(mkdir($root, 0700), 'Unable to create fixture directory');
 try {
     $config = new Config();
@@ -278,6 +385,11 @@ try {
     $settings['Runtime']['DatabaseDsn'] = 'sqlite::memory:';
     (new ReflectionProperty(Config::class, 'config'))->setValue($config, $settings);
     $paths = new PathService($config);
+    if ($outputRoot) {
+        testTemporaryOutputRecovery($config, $paths, $root);
+        echo "Mounted output recovery and retry test passed\n";
+        return;
+    }
     if (in_array('--no-hardlinks', $argv, true)) {
         check(!function_exists('link'), 'Run the unsupported-storage test with link() disabled');
         $source = "{$root}/source.mkv";
@@ -299,6 +411,7 @@ try {
     testOutputFinalization($paths, $config, $root);
     testTemplatesAndBatches($config, $paths, $root);
     testProgress();
+    testPausedOrphanRecovery(clone $config, $root);
     testTemporaryOutputRecovery($config, $paths, $root);
     echo "PullRequestReviewTest passed\n";
 } finally {

@@ -226,7 +226,7 @@ final class Repository
             $statement = $this->pdo->query(
                 "SELECT id
                  FROM jobs
-                 WHERE status IN ('queued', 'ready') AND worker_pid IS NULL
+                 WHERE status IN ('queued', 'ready') AND worker_pid IS NULL AND owner_pid IS NULL
                  ORDER BY position ASC, created_at ASC
                  LIMIT 1"
             );
@@ -241,6 +241,8 @@ final class Repository
                 'UPDATE jobs
                  SET status = :status,
                      worker_pid = :worker_pid,
+                     owner_pid = :owner_pid,
+                     owner_process_token = :owner_process_token,
                      started_at = COALESCE(started_at, :started_at),
                      finished_at = NULL,
                      last_heartbeat_at = :last_heartbeat_at,
@@ -251,6 +253,8 @@ final class Repository
             $update->execute([
                 'status' => 'running',
                 'worker_pid' => $workerPid,
+                'owner_pid' => $workerPid,
+                'owner_process_token' => $workerPid !== null ? (ProcessIdentity::read($workerPid)['token'] ?? null) : null,
                 'started_at' => $now,
                 'last_heartbeat_at' => $now,
                 'updated_at' => $now,
@@ -281,12 +285,12 @@ final class Repository
         return $job;
     }
 
-    public function recoverInterruptedJobs(callable $discardTemporaryOutput): void
+    public function recoverInterruptedJobs(callable $discardTemporaryOutput, ?callable $stopOrphan = null): void
     {
         // Serialize recovery with claims and control actions from other processes.
         $this->pdo->exec('BEGIN IMMEDIATE');
         try {
-            $this->recoverInterruptedJobsLocked($discardTemporaryOutput);
+            $this->recoverInterruptedJobsLocked($discardTemporaryOutput, $stopOrphan);
             $this->pdo->exec('COMMIT');
         } catch (\Throwable $error) {
             $this->pdo->exec('ROLLBACK');
@@ -294,28 +298,45 @@ final class Repository
         }
     }
 
-    private function recoverInterruptedJobsLocked(callable $discardTemporaryOutput): void
+    private function recoverInterruptedJobsLocked(callable $discardTemporaryOutput, ?callable $stopOrphan): void
     {
         $statement = $this->pdo->query(
             "SELECT * FROM jobs
              WHERE status IN ('running', 'cancel_requested')
                 OR (status = 'paused' AND worker_pid IS NOT NULL)
                 OR (status IN ('queued', 'ready', 'failed', 'completed', 'cancelled') AND worker_pid IS NOT NULL)
+                OR owner_pid IS NOT NULL
                 OR (status IN ('completed', 'cancelled') AND temporary_output_path IS NOT NULL)"
         );
 
         foreach ($statement->fetchAll() as $row) {
-            $pid = (int) ($row['worker_pid'] ?? 0);
-            if ($pid > 0 && (@posix_kill($pid, 0) || posix_get_last_error() === 1)) {
+            $job = $this->hydrateJob($row);
+            $ownerPid = (int) ($row['owner_pid'] ?? $job['result']['started_by_worker_pid'] ?? 0);
+            $owner = ProcessIdentity::read($ownerPid);
+            $ownerToken = $row['owner_process_token'] ?? null;
+            $ownerIsAlive = $owner === null
+                ? ProcessIdentity::exists($ownerPid)
+                : $owner['alive'] && ($ownerToken === null || $owner['token'] === $ownerToken);
+            if ($ownerIsAlive) {
                 continue;
             }
-            if (!$discardTemporaryOutput($this->hydrateJob($row))) {
+            $pid = (int) ($row['worker_pid'] ?? 0);
+            if ($pid !== $ownerPid && $stopOrphan !== null && !$stopOrphan($job)) {
+                continue;
+            }
+            if (!$discardTemporaryOutput($job)) {
                 continue;
             }
 
             $jobId = (string) $row['id'];
             $status = (string) $row['status'];
-            $fields = ['temporary_output_path' => null, 'worker_pid' => null];
+            $fields = [
+                'temporary_output_path' => null,
+                'worker_pid' => null,
+                'worker_process_token' => null,
+                'owner_pid' => null,
+                'owner_process_token' => null,
+            ];
             if ($status === 'cancel_requested') {
                 $this->updateJobStatus($jobId, 'cancelled', 'Recovered cancelled job after worker restart', $fields);
                 continue;
@@ -363,6 +384,9 @@ final class Repository
 
         if (in_array($status, ['completed', 'failed', 'cancelled'], true)) {
             $fields['worker_pid'] = null;
+            $fields['worker_process_token'] = null;
+            $fields['owner_pid'] = null;
+            $fields['owner_process_token'] = null;
             $fields['finished_at'] = gmdate('c');
         }
 
@@ -418,8 +442,10 @@ final class Repository
         $result = is_array($job['result'] ?? null) ? $job['result'] : [];
         $result = array_merge($result, $resultContext);
 
-        return $this->updateJobStatus($jobId, 'running', 'Worker process started', [
+        $status = in_array($job['status'], ['paused', 'cancel_requested'], true) ? $job['status'] : 'running';
+        return $this->updateJobStatus($jobId, $status, 'Worker process started', [
             'worker_pid' => $workerPid,
+            'worker_process_token' => ProcessIdentity::read($workerPid)['token'] ?? null,
             'result' => $result,
             'progress' => [
                 'phase' => 'starting',
@@ -603,7 +629,7 @@ final class Repository
         return match ($action) {
             'pause' => $this->updateJobStatus($jobId, 'paused', 'Pause requested'),
             'resume' => $this->updateJobStatus($jobId, 'queued', 'Resume requested'),
-            'cancel' => in_array($job['status'], ['running', 'paused'], true)
+            'cancel' => in_array($job['status'], ['running', 'paused', 'cancel_requested'], true) || $job['worker_pid'] !== null
                 ? $this->updateJobStatus($jobId, 'cancel_requested', 'Cancel requested')
                 : $this->markJobCancelled($jobId, $job['result'] ?? []),
             'retry' => $this->retryJob($jobId),
@@ -1152,6 +1178,7 @@ final class Repository
             'progress' => json_decode((string) ($row['progress_json'] ?? 'null'), true),
             'result' => json_decode((string) ($row['result_json'] ?? 'null'), true),
             'temporary_output_path' => $row['temporary_output_path'] ?? null,
+            'worker_process_token' => $row['worker_process_token'] ?? null,
             'error_text' => $row['error_text'],
             'worker_pid' => isset($row['worker_pid']) ? (int) $row['worker_pid'] : null,
             'started_at' => $row['started_at'] ?? null,
@@ -1316,6 +1343,9 @@ final class Repository
             'progress' => 'progress_json',
             'result' => 'result_json',
             'temporary_output_path' => 'temporary_output_path',
+            'worker_process_token' => 'worker_process_token',
+            'owner_pid' => 'owner_pid',
+            'owner_process_token' => 'owner_process_token',
             'error_text' => 'error_text',
             'worker_pid' => 'worker_pid',
             'started_at' => 'started_at',
