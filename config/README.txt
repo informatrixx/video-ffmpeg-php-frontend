@@ -16,6 +16,16 @@ SQLite database for jobs, batches, templates, worker state and events.
 worker-feedback.jsonl
 Append-only worker feedback stream. Each line is a JSON object with the current worker state.
 
+Output storage:
+- Video jobs using `move` or `error` require hard links within each output directory.
+  The worker checks this before starting FFmpeg. Local Linux filesystems such
+  as ext4 typically support hard links. exFAT does not, and support on network
+  mounts depends on the server and mount configuration.
+- `overwrite` uses atomic rename within the output directory.
+- The worker tracks each temporary video and its lock in the job database.
+  Recovery waits for an interrupted encoder to release the lock. A retry
+  removes the previous temporary video before encoding again.
+
 ID
 Simple unique ID for the installation.
 

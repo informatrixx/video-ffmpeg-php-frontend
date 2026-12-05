@@ -62,6 +62,9 @@ final class FfmpegCommandBuilder
         $primaryInput = $preparedInputs[0];
         $outputFolder = $this->paths->assertWritableOutputFolder((string) ($job['output_folder'] ?? ($plan['job']['output_folder'] ?? '')));
         $outputConflictStrategy = $this->resolveOutputConflictStrategy($plan);
+        if ($outputConflictStrategy !== 'overwrite') {
+            $this->paths->assertHardlinkPublicationSupported($outputFolder);
+        }
         $resolvedOutput = $this->paths->resolveOutputPath(
             $outputFolder,
             (string) ($job['output_file'] ?? ($plan['job']['output_file'] ?? 'output.mkv')),

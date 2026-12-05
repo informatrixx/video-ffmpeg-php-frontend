@@ -116,6 +116,7 @@ final class Database
                 compiled_plan_json TEXT,
                 progress_json TEXT,
                 result_json TEXT,
+                temporary_output_path TEXT,
                 error_text TEXT,
                 worker_pid INTEGER,
                 started_at TEXT,
@@ -159,6 +160,7 @@ final class Database
         }
 
         $this->ensureColumn($pdo, 'jobs', 'progress_json', 'TEXT');
+        $this->ensureColumn($pdo, 'jobs', 'temporary_output_path', 'TEXT');
         $this->ensureColumn($pdo, 'jobs', 'worker_pid', 'INTEGER');
         $this->ensureColumn($pdo, 'jobs', 'started_at', 'TEXT');
         $this->ensureColumn($pdo, 'jobs', 'finished_at', 'TEXT');

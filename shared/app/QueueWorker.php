@@ -19,6 +19,8 @@ final class QueueWorker
      * @var resource|null
      */
     private $process = null;
+    /** @var resource|null */
+    private $temporaryOutputLock = null;
 
     /**
      * @var array<int, resource>
@@ -57,7 +59,9 @@ final class QueueWorker
     public function run(bool $singleShot = false): void
     {
         $this->installSignalHandlers();
-        $this->repository->recoverInterruptedJobs();
+        $recover = fn (array $job): bool => $this->runtime->paths()->discardTemporaryVideoOutput($job);
+        $this->repository->recoverInterruptedJobs($recover);
+        $nextRecoveryAt = time() + 5;
         $this->reportState('idle', ['message' => 'Worker booted']);
 
         $processedAny = false;
@@ -75,6 +79,11 @@ final class QueueWorker
             if ($this->hasBackgroundAnalysisTasks()) {
                 usleep($this->config->workerPollIntervalMs() * 1000);
                 continue;
+            }
+
+            if (time() >= $nextRecoveryAt) {
+                $this->repository->recoverInterruptedJobs($recover);
+                $nextRecoveryAt = time() + 5;
             }
 
             $job = $this->repository->acquireNextRunnableJob(getmypid());
@@ -100,8 +109,7 @@ final class QueueWorker
                 'stderr_tail' => $this->stderrTail,
                 'message' => 'Worker shutdown requested',
             ]);
-            $this->cleanupActiveCommandTemporaryOutput();
-            $this->cleanupActiveProcess();
+            $this->cleanupActiveProcess(true);
         }
 
         $this->terminateBackgroundAnalysisTasks();
@@ -142,6 +150,14 @@ final class QueueWorker
         $this->progressHasReachedEndMarker = false;
 
         try {
+            if (!$this->runtime->paths()->discardTemporaryVideoOutput($job)) {
+                throw new \RuntimeException('Previous temporary output could not be safely removed: ' . $job['temporary_output_path']);
+            }
+            if (isset($job['temporary_output_path'])) {
+                $this->repository->clearTemporaryOutput($job['id'], $job['temporary_output_path']);
+                $job['temporary_output_path'] = null;
+                $this->activeJob = $job;
+            }
             $job = $this->prepareJob($job);
             $this->activeJob = $job;
             $command = $this->buildCommand($job);
@@ -150,6 +166,7 @@ final class QueueWorker
             $job = $this->repository->updateJobStatus($job['id'], 'running', 'Job starting', [
                 'output_folder' => $command['output']['folder'],
                 'output_file' => $command['output']['file_name'],
+                'temporary_output_path' => $command['temporary_output_path'] ?? null,
                 'result' => [
                     'command' => $command['command'],
                     'output_path' => $command['output_path'],
@@ -164,6 +181,19 @@ final class QueueWorker
                 1 => ['pipe', 'w'],
                 2 => ['pipe', 'w'],
             ];
+            if (isset($command['temporary_output_path'])) {
+                $lockPath = $command['temporary_output_path'] . '.lock';
+                $lock = @fopen($lockPath, 'x+b');
+                if ($lock === false) {
+                    throw new \RuntimeException("Could not create temporary output lock: {$lockPath}");
+                }
+                $this->temporaryOutputLock = $lock;
+                if (!flock($lock, LOCK_EX | LOCK_NB)) {
+                    throw new \RuntimeException("Could not lock temporary output: {$lockPath}");
+                }
+                // FFmpeg inherits the open lock, so it remains held if PHP dies.
+                $descriptorSpec[3] = $lock;
+            }
 
             $process = proc_open(
                 array_merge(['/usr/bin/setsid'], $command['command']),
@@ -204,6 +234,7 @@ final class QueueWorker
                 'output_path' => $command['output_path'],
             ]);
         } catch (\Throwable $throwable) {
+            $this->terminateProcessGroup(SIGTERM);
             $currentJob = $this->repository->getJob($job['id']) ?? $job;
             if (in_array(($currentJob['status'] ?? ''), ['cancel_requested', 'cancelled'], true)) {
                 $this->repository->markJobCancelled($job['id'], [
@@ -212,12 +243,11 @@ final class QueueWorker
                     'stderr_tail' => $this->stderrTail,
                     'message' => $throwable->getMessage(),
                 ]);
-                $this->cleanupActiveCommandTemporaryOutput();
                 $this->reportState('cancelled', [
                     'job_id' => $job['id'],
                     'message' => $throwable->getMessage(),
                 ]);
-                $this->cleanupActiveProcess();
+                $this->cleanupActiveProcess(true);
                 return;
             }
 
@@ -225,12 +255,11 @@ final class QueueWorker
                 'command' => $this->activeCommand['command'] ?? [],
                 'output_path' => $this->activeCommand['output_path'] ?? null,
             ]);
-            $this->cleanupActiveCommandTemporaryOutput();
             $this->reportState('failed', [
                 'job_id' => $job['id'],
                 'message' => $throwable->getMessage(),
             ]);
-            $this->cleanupActiveProcess();
+            $this->cleanupActiveProcess(true);
         }
     }
 
@@ -244,7 +273,7 @@ final class QueueWorker
         $job = $this->repository->getJob($this->activeJob['id']);
         if ($job === null) {
             $this->terminateProcessGroup(SIGTERM);
-            $this->cleanupActiveProcess();
+            $this->cleanupActiveProcess(true);
             return;
         }
 
@@ -340,8 +369,7 @@ final class QueueWorker
         if (in_array($job['status'], ['cancel_requested', 'cancelled'], true) || $this->shutdownRequested) {
             $this->repository->markJobCancelled($job['id'], $result);
             $this->reportState('cancelled', ['job_id' => $job['id']]);
-            $this->cleanupActiveCommandTemporaryOutput();
-            $this->cleanupActiveProcess();
+            $this->cleanupActiveProcess(true);
             return;
         }
 
@@ -363,20 +391,19 @@ final class QueueWorker
             }
             $this->repository->markJobCompleted($job['id'], $result);
             $this->reportState('completed', ['job_id' => $job['id']]);
-            $this->cleanupActiveProcess();
+            $this->cleanupActiveProcess(true);
             return;
         }
 
         $message = ($this->activeCommand['kind'] ?? null) === 'archive'
             ? 'Archive command exited with code ' . $exitCode
             : 'FFmpeg exited with code ' . $exitCode;
-        $this->cleanupActiveCommandTemporaryOutput();
         $this->repository->markJobFailed($job['id'], $message, $result);
         $this->reportState('failed', [
             'job_id' => $job['id'],
             'message' => $message,
         ]);
-        $this->cleanupActiveProcess();
+        $this->cleanupActiveProcess(true);
     }
 
     private function drainProcessPipes(): void
@@ -717,7 +744,7 @@ final class QueueWorker
         @posix_kill(-$this->activePid, $signal);
     }
 
-    private function cleanupActiveProcess(): void
+    private function cleanupActiveProcess(bool $discardTemporaryOutput = false): void
     {
         foreach ($this->pipes as $pipe) {
             if (is_resource($pipe)) {
@@ -728,6 +755,16 @@ final class QueueWorker
 
         if (is_resource($this->process)) {
             proc_close($this->process);
+        }
+
+        if (is_resource($this->temporaryOutputLock)) {
+            fclose($this->temporaryOutputLock);
+            $this->temporaryOutputLock = null;
+            if ($discardTemporaryOutput && isset($this->activeJob['temporary_output_path'])
+                && $this->runtime->paths()->discardTemporaryVideoOutput($this->activeJob)
+            ) {
+                $this->repository->clearTemporaryOutput($this->activeJob['id'], $this->activeJob['temporary_output_path']);
+            }
         }
 
         $this->process = null;
@@ -746,30 +783,6 @@ final class QueueWorker
         $this->lastProgressSampleAt = 0.0;
         $this->lastProgressSpeed = null;
         $this->progressHasReachedEndMarker = false;
-    }
-
-    private function cleanupActiveCommandTemporaryOutput(): void
-    {
-        $activeCommand = is_array($this->activeCommand) ? $this->activeCommand : [];
-        $this->cleanupTemporaryOutputPath(
-            (string) ($activeCommand['temporary_output_path'] ?? $activeCommand['output_path'] ?? null)
-        );
-    }
-
-    private function cleanupTemporaryOutputPath(?string $temporaryPath): void
-    {
-        if ($temporaryPath === null || $temporaryPath === '') {
-            return;
-        }
-
-        $baseName = basename($temporaryPath);
-        if (!str_starts_with($baseName, '.quma.')) {
-            return;
-        }
-
-        if (is_file($temporaryPath)) {
-            @unlink($temporaryPath);
-        }
     }
 
     private function finalizeCompletedVideoOutput(array $result): array

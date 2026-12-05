@@ -204,6 +204,71 @@ function testProgress(): void
     check($resolve->invoke($worker, 50.0, 104.0, false, 40.0) === 40.0, 'Progress exceeded media duration');
 }
 
+function testTemporaryOutputRecovery(Config $config, PathService $paths, string $root): void
+{
+    $runtime = App\Runtime::boot();
+    (new ReflectionProperty(App\Runtime::class, 'config'))->setValue($runtime, $config);
+    $repository = $runtime->repository();
+    $source = "{$root}/recovery-source.mkv";
+    file_put_contents($source, 'source');
+    $job = $repository->createJob([
+        'source_path' => $source,
+        'output_folder' => $root,
+        'output_file' => 'recovery-target.mkv',
+        'compiled_plan' => ['options' => ['overwrite' => true]],
+    ]);
+    $temporary = "{$root}/.quma.{$job['id']}.123456789abc.mkv";
+    $foreign = "{$root}/.quma.foreign.mkv";
+    file_put_contents($temporary, 'partial output');
+    file_put_contents($foreign, 'foreign file');
+
+    $lock = fopen($temporary . '.lock', 'x+b');
+    check(flock($lock, LOCK_EX | LOCK_NB), 'Could not lock recovery fixture');
+    $process = proc_open(['/bin/sleep', '30'], [3 => $lock], $pipes);
+    check(is_resource($process), 'Could not start encoder stand-in');
+    fclose($lock);
+    try {
+        $repository->updateJobStatus($job['id'], 'running', null, ['temporary_output_path' => $temporary]);
+        $recover = fn (array $candidate): bool => $paths->discardTemporaryVideoOutput($candidate);
+        $repository->recoverInterruptedJobs($recover);
+        check(is_file($temporary) && $repository->getJob($job['id'])['status'] === 'running', 'Recovery touched an active output after the parent closed its lock');
+    } finally {
+        proc_terminate($process, SIGKILL);
+        proc_close($process);
+    }
+
+    $repository->recoverInterruptedJobs($recover);
+    $recovered = $repository->getJob($job['id']);
+    check($recovered['status'] === 'queued' && $recovered['temporary_output_path'] === null, 'Interrupted job was not recovered');
+    check(!file_exists($temporary) && !file_exists($temporary . '.lock'), 'Interrupted output was not removed');
+    check(file_get_contents($foreign) === 'foreign file', 'Recovery deleted a foreign file');
+    $foreignJob = array_replace($recovered, ['temporary_output_path' => $foreign]);
+    check(!$paths->discardTemporaryVideoOutput($foreignJob) && is_file($foreign), 'Foreign path passed ownership validation');
+
+    // A finalization failure retains the completed media until the next attempt.
+    file_put_contents($temporary, 'encoded output');
+    touch($temporary . '.lock');
+    $repository->updateJob($job['id'], ['temporary_output_path' => $temporary]);
+    $repository->markJobFailed($job['id'], 'Finalization failed', ['temporary_output_path' => $temporary]);
+    $retried = $repository->retryJob($job['id']);
+    check($retried['result'] === null && $retried['temporary_output_path'] === $temporary, 'Retry lost the previous attempt path');
+    $configSettings = $config->all();
+    $configSettings['Binaries']['ffmpeg'] = '/bin/false';
+    $configSettings['Runtime']['WorkerFeedbackFile'] = "{$root}/worker-feedback.jsonl";
+    (new ReflectionProperty(Config::class, 'config'))->setValue($config, $configSettings);
+    (new QueueWorker($runtime))->run(true);
+    check($repository->getJob($job['id'])['status'] === 'failed', 'Retry did not run the test encoder');
+    check(!file_exists($temporary) && !file_exists($temporary . '.lock'), 'Retry left the previous attempt behind');
+    check($repository->getJob($job['id'])['temporary_output_path'] === null, 'Failed retry left its temporary path registered');
+
+    mkdir("{$root}/nested");
+    file_put_contents("{$root}/nested/.quma.interrupted.mkv", 'partial');
+    file_put_contents("{$root}/nested/clip.mkv", 'source');
+    $pathsFound = array_column($paths->listBatchCandidates($root, true), 'path');
+    check(in_array("{$root}/nested/clip.mkv", $pathsFound, true), 'Recursive scan lost a real input');
+    check(array_filter($pathsFound, static fn (string $path): bool => str_starts_with(basename($path), '.quma.')) === [], 'Recursive scan included temporary output');
+}
+
 $root = sys_get_temp_dir() . '/quma-review-' . bin2hex(random_bytes(8));
 check(mkdir($root, 0700), 'Unable to create fixture directory');
 try {
@@ -213,9 +278,28 @@ try {
     $settings['Runtime']['DatabaseDsn'] = 'sqlite::memory:';
     (new ReflectionProperty(Config::class, 'config'))->setValue($config, $settings);
     $paths = new PathService($config);
+    if (in_array('--no-hardlinks', $argv, true)) {
+        check(!function_exists('link'), 'Run the unsupported-storage test with link() disabled');
+        $source = "{$root}/source.mkv";
+        touch($source);
+        $job = ['source_path' => $source, 'output_folder' => $root, 'output_file' => 'target.mkv', 'compiled_plan' => []];
+        $builder = new FfmpegCommandBuilder($config, $paths);
+        $noHardlinksSettings = $config->all();
+        foreach (['move', 'error'] as $strategy) {
+            $noHardlinksSettings['OutputFileExists'] = $strategy;
+            (new ReflectionProperty(Config::class, 'config'))->setValue($config, $noHardlinksSettings);
+            expectFailure(fn () => $builder->build($job), 'Output folder must support hard links for move/error');
+            check(glob("{$root}/.quma.*") === [], 'Failed capability check left a probe behind');
+        }
+        $job['compiled_plan']['options']['overwrite'] = true;
+        check($builder->build($job)['output_file_exists_strategy'] === 'overwrite', 'Overwrite should not require hard links');
+        echo "Hardlink capability failure test passed\n";
+        return;
+    }
     testOutputFinalization($paths, $config, $root);
     testTemplatesAndBatches($config, $paths, $root);
     testProgress();
+    testTemporaryOutputRecovery($config, $paths, $root);
     echo "PullRequestReviewTest passed\n";
 } finally {
     $entries = new RecursiveIteratorIterator(

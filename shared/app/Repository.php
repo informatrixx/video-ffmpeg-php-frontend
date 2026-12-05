@@ -226,7 +226,7 @@ final class Repository
             $statement = $this->pdo->query(
                 "SELECT id
                  FROM jobs
-                 WHERE status IN ('queued', 'ready')
+                 WHERE status IN ('queued', 'ready') AND worker_pid IS NULL
                  ORDER BY position ASC, created_at ASC
                  LIMIT 1"
             );
@@ -281,33 +281,63 @@ final class Repository
         return $job;
     }
 
-    public function recoverInterruptedJobs(): void
+    public function recoverInterruptedJobs(callable $discardTemporaryOutput): void
+    {
+        // Serialize recovery with claims and control actions from other processes.
+        $this->pdo->exec('BEGIN IMMEDIATE');
+        try {
+            $this->recoverInterruptedJobsLocked($discardTemporaryOutput);
+            $this->pdo->exec('COMMIT');
+        } catch (\Throwable $error) {
+            $this->pdo->exec('ROLLBACK');
+            throw $error;
+        }
+    }
+
+    private function recoverInterruptedJobsLocked(callable $discardTemporaryOutput): void
     {
         $statement = $this->pdo->query(
-            "SELECT id, batch_id, status FROM jobs
+            "SELECT * FROM jobs
              WHERE status IN ('running', 'cancel_requested')
                 OR (status = 'paused' AND worker_pid IS NOT NULL)
-                OR (status IN ('queued', 'ready', 'failed', 'completed', 'cancelled') AND worker_pid IS NOT NULL)"
+                OR (status IN ('queued', 'ready', 'failed', 'completed', 'cancelled') AND worker_pid IS NOT NULL)
+                OR (status IN ('completed', 'cancelled') AND temporary_output_path IS NOT NULL)"
         );
 
         foreach ($statement->fetchAll() as $row) {
+            $pid = (int) ($row['worker_pid'] ?? 0);
+            if ($pid > 0 && (@posix_kill($pid, 0) || posix_get_last_error() === 1)) {
+                continue;
+            }
+            if (!$discardTemporaryOutput($this->hydrateJob($row))) {
+                continue;
+            }
+
             $jobId = (string) $row['id'];
             $status = (string) $row['status'];
+            $fields = ['temporary_output_path' => null, 'worker_pid' => null];
             if ($status === 'cancel_requested') {
-                $this->updateJobStatus($jobId, 'cancelled', 'Recovered cancelled job after worker restart');
+                $this->updateJobStatus($jobId, 'cancelled', 'Recovered cancelled job after worker restart', $fields);
                 continue;
             }
 
             if ($status === 'running') {
-                $this->updateJobStatus($jobId, 'queued', 'Worker restarted; job returned to queue');
+                $this->updateJobStatus($jobId, 'queued', 'Worker restarted; job returned to queue', $fields);
                 continue;
             }
 
-            $this->updateJobFields($jobId, [
-                'worker_pid' => null,
+            $this->updateJobFields($jobId, $fields + [
                 'last_heartbeat_at' => gmdate('c'),
             ]);
         }
+    }
+
+    public function clearTemporaryOutput(string $jobId, string $path): void
+    {
+        $statement = $this->pdo->prepare(
+            'UPDATE jobs SET temporary_output_path = NULL WHERE id = :id AND temporary_output_path = :path'
+        );
+        $statement->execute(['id' => $jobId, 'path' => $path]);
     }
 
     public function updateJobStatus(string $jobId, string $status, ?string $message = null, array $extraFields = []): array
@@ -1121,6 +1151,7 @@ final class Repository
             'compiled_plan' => json_decode((string) ($row['compiled_plan_json'] ?? 'null'), true),
             'progress' => json_decode((string) ($row['progress_json'] ?? 'null'), true),
             'result' => json_decode((string) ($row['result_json'] ?? 'null'), true),
+            'temporary_output_path' => $row['temporary_output_path'] ?? null,
             'error_text' => $row['error_text'],
             'worker_pid' => isset($row['worker_pid']) ? (int) $row['worker_pid'] : null,
             'started_at' => $row['started_at'] ?? null,
@@ -1284,6 +1315,7 @@ final class Repository
             'compiled_plan' => 'compiled_plan_json',
             'progress' => 'progress_json',
             'result' => 'result_json',
+            'temporary_output_path' => 'temporary_output_path',
             'error_text' => 'error_text',
             'worker_pid' => 'worker_pid',
             'started_at' => 'started_at',

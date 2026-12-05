@@ -241,6 +241,81 @@ final class PathService
         }
     }
 
+    public function assertHardlinkPublicationSupported(string $folder): void
+    {
+        $folder = $this->assertWritableOutputFolder($folder);
+        $probe = $folder . '/.quma.link-probe.' . bin2hex(random_bytes(12));
+        $file = @fopen($probe, 'xb');
+        if ($file === false) {
+            throw new \RuntimeException("Could not create an output probe in: {$folder}");
+        }
+        fclose($file);
+
+        try {
+            if (!function_exists('link') || !@link($probe, $probe . '.link')) {
+                throw new \RuntimeException("Output folder must support hard links for move/error: {$folder}");
+            }
+            @unlink($probe . '.link');
+        } finally {
+            @unlink($probe);
+        }
+    }
+
+    public function discardTemporaryVideoOutput(array $job): bool
+    {
+        $path = $job['temporary_output_path'] ?? null;
+        if ($path === null) {
+            return true;
+        }
+        $prefix = '.quma.' . (preg_replace('/[^A-Za-z0-9._-]/', '-', $job['id']) ?? '') . '.';
+        $name = basename($path);
+        $folder = dirname($path);
+        clearstatcache(true);
+        if ($folder !== rtrim($job['output_folder'], '/')
+            || !str_starts_with($name, $prefix)
+            || preg_match('/^[a-f0-9]{12}\..+$/D', substr($name, strlen($prefix))) !== 1
+            || !$this->isWithinRoots($folder, $this->config->outputRoots())
+        ) {
+            return false;
+        }
+        if (!is_dir($folder)) {
+            return false;
+        }
+        if (realpath($folder) !== $folder || is_link($path)) {
+            return false;
+        }
+        $lockPath = $path . '.lock';
+        if (!file_exists($lockPath) && !is_link($lockPath)) {
+            return !file_exists($path);
+        }
+        if (is_link($lockPath) || !is_file($lockPath)) {
+            return false;
+        }
+        $lock = @fopen($lockPath, 'rb');
+        if ($lock === false) {
+            return false;
+        }
+        try {
+            if (!flock($lock, LOCK_EX | LOCK_NB)) {
+                return false;
+            }
+            clearstatcache(true);
+            $openLock = fstat($lock);
+            $currentLock = @lstat($lockPath);
+            if ($openLock === false || $currentLock === false
+                || $openLock['dev'] !== $currentLock['dev'] || $openLock['ino'] !== $currentLock['ino']
+            ) {
+                return false;
+            }
+            if (is_link($path) || (file_exists($path) && (!is_file($path) || !@unlink($path)))) {
+                return false;
+            }
+            return @unlink($lockPath);
+        } finally {
+            fclose($lock);
+        }
+    }
+
     public function finalizeVideoOutput(string $temporaryPath, string $finalPath, string $strategy, array $inputPaths): string
     {
         clearstatcache(true);
@@ -341,7 +416,7 @@ final class PathService
         }
 
         foreach ($iterator as $item) {
-            if (!$item->isFile()) {
+            if (!$item->isFile() || str_starts_with($item->getFilename(), '.quma.')) {
                 continue;
             }
 
