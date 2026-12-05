@@ -340,6 +340,14 @@ final class Repository
             }
             $publishedResult = $recoverPublication !== null ? $recoverPublication($job) : null;
             if ($publishedResult !== null) {
+                if (isset($publishedResult['publication_conflict'])) {
+                    $this->markJobFailed(
+                        $job['id'],
+                        'Cannot verify interrupted overwrite; automatic retry skipped: ' . $publishedResult['publication_conflict'],
+                        $publishedResult
+                    );
+                    continue;
+                }
                 // Keep the attempt file until COMMIT so recovery can be retried after another crash.
                 $this->markJobCompleted($job['id'], $publishedResult);
                 $publishedJobs[] = $job;

@@ -380,8 +380,6 @@ final class PathService
         return [
             'dev' => $stat['dev'],
             'ino' => $stat['ino'],
-            'size' => $stat['size'],
-            'mtime' => $stat['mtime'],
         ];
     }
 
@@ -395,17 +393,30 @@ final class PathService
         }
 
         $target = $publication['target'];
-        if (dirname($target) !== dirname($temporaryPath) || $target === $temporaryPath
-            || $this->outputFileIdentity($target) !== $publication['identity']
-        ) {
+        if (dirname($target) !== dirname($temporaryPath) || $target === $temporaryPath) {
             return null;
         }
 
+        // Earlier journal entries also recorded size and mtime, which can change in place.
+        $identity = [
+            'dev' => $publication['identity']['dev'],
+            'ino' => $publication['identity']['ino'],
+        ];
+        $targetIdentity = $this->outputFileIdentity($target);
         $temporaryIdentity = $this->outputFileIdentity($temporaryPath);
-        $published = $publication['strategy'] === 'overwrite'
-            ? $temporaryIdentity === null && !is_link($temporaryPath) && !file_exists($temporaryPath)
-            : $temporaryIdentity === $publication['identity'];
-        if (!$published) {
+        if ($publication['strategy'] === 'overwrite') {
+            if ($temporaryIdentity === $identity) {
+                // The encoded file is still at the source of the atomic rename.
+                return null;
+            }
+            if ($targetIdentity !== $identity || $temporaryIdentity !== null
+                || is_link($temporaryPath) || file_exists($temporaryPath)
+            ) {
+                unset($result['pending_publication']);
+                $result['publication_conflict'] = $target;
+                return $result;
+            }
+        } elseif ($targetIdentity !== $identity || $temporaryIdentity !== $identity) {
             return null;
         }
 

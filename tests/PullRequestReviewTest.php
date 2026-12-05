@@ -293,7 +293,7 @@ function testCrashAfterPublication(Config $config, string $root): void
         return $runtime;
     };
 
-    foreach (['move', 'error', 'overwrite', 'foreign'] as $case) {
+    foreach (['move', 'error', 'overwrite', 'overwrite-replaced', 'foreign'] as $case) {
         $repository = $runtimeWithConfig()->repository();
         $folder = "{$root}/publication-{$case}";
         mkdir($folder);
@@ -335,7 +335,7 @@ function testCrashAfterPublication(Config $config, string $root): void
                     (new ReflectionProperty(QueueWorker::class, 'activeCommand'))->setValue($worker, [
                         'temporary_output_path' => $temporary,
                         'final_output_path' => $target,
-                        'output_file_exists_strategy' => $case,
+                        'output_file_exists_strategy' => $case === 'overwrite-replaced' ? 'overwrite' : $case,
                         'input_paths' => [$source],
                     ]);
                     (new ReflectionMethod(QueueWorker::class, 'finalizeCompletedVideoOutput'))->invoke($worker, [
@@ -368,12 +368,38 @@ function testCrashAfterPublication(Config $config, string $root): void
             continue;
         }
 
-        (new QueueWorker($restarted))->run(true);
         $actualTarget = $case === 'move' ? "{$folder}/encoded-001.mkv" : $target;
+        if ($case === 'overwrite-replaced') {
+            $replacement = "{$folder}/replacement.mkv";
+            file_put_contents($replacement, 'externally replaced output');
+            rename($replacement, $actualTarget);
+            (new QueueWorker($restarted))->run(true);
+            $failed = $repository->getJob($id);
+            check($failed['status'] === 'failed', 'Ambiguous overwrite was not reported as a conflict');
+            check(($failed['result']['publication_conflict'] ?? null) === $actualTarget, 'Conflict lost its target path');
+            check(file_get_contents($actualTarget) === 'externally replaced output', 'Recovery overwrote a replacement file');
+            check(count(glob("{$folder}/encoded*.mkv")) === 1, 'Conflict recovery duplicated the output');
+            (new QueueWorker($runtimeWithConfig()))->run(true);
+            check($repository->getJob($id)['status'] === 'failed', 'A later recovery requeued the conflict');
+            continue;
+        }
+
+        if ($case === 'error') {
+            $legacyResult = $repository->getJob($id)['result'];
+            $legacyResult['pending_publication']['identity'] += [
+                'size' => filesize($actualTarget),
+                'mtime' => filemtime($actualTarget),
+            ];
+            $repository->recordOutputPublication($id, $temporary, $legacyResult);
+        }
+        // A media service may update the same inode while the worker is down.
+        file_put_contents($actualTarget, ' + external metadata', FILE_APPEND);
+        touch($actualTarget, time() - 300);
+        (new QueueWorker($restarted))->run(true);
         $completed = $repository->getJob($id);
         check($completed['status'] === 'completed', "Published {$case} job was not recovered");
         check($completed['output_file'] === basename($actualTarget) && $completed['result']['output_path'] === $actualTarget, 'Recovered the wrong name');
-        check(file_get_contents($actualTarget) === 'completed encode', 'Recovered result differs from the published file');
+        check(file_get_contents($actualTarget) === 'completed encode + external metadata', 'Recovery lost the in-place change');
         check($completed['temporary_output_path'] === null && glob("{$folder}/.quma.*") === [], 'Recovery left temporary files behind');
         check(count(glob("{$folder}/encoded*.mkv")) === ($case === 'move' ? 2 : 1), 'Recovery duplicated the published output');
         if ($case === 'move') {
