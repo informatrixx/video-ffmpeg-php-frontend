@@ -67,13 +67,16 @@ final class FfmpegCommandBuilder
             (string) ($job['output_file'] ?? ($plan['job']['output_file'] ?? 'output.mkv')),
             $outputConflictStrategy
         );
+        $inputPaths = array_column($preparedInputs, 'source_path');
+        $this->paths->assertOutputIsNotInput($resolvedOutput['path'], $inputPaths);
         $temporaryOutput = $this->buildTemporaryOutputPath($resolvedOutput, $job);
+        $this->paths->assertOutputIsNotInput($temporaryOutput['path'], $inputPaths);
 
         $command = [
             $this->config->ffmpegPath(),
             '-hide_banner',
             '-nostdin',
-            '-y',
+            '-n',
             '-progress',
             'pipe:2',
             '-stats_period',
@@ -270,10 +273,7 @@ final class FfmpegCommandBuilder
             'command' => $command,
             'kind' => 'ffmpeg',
             'source_path' => $primaryInput['source_path'],
-            'input_paths' => array_map(
-                static fn (array $input): string => $input['source_path'],
-                $preparedInputs
-            ),
+            'input_paths' => $inputPaths,
             'output_file_exists_strategy' => $outputConflictStrategy,
             'output' => $resolvedOutput,
             'output_path' => $temporaryOutput['path'],
@@ -297,11 +297,13 @@ final class FfmpegCommandBuilder
         if ($jobToken === '' || $jobToken === '-') {
             $jobToken = 'job';
         }
+        $extension = pathinfo($finalFileName, PATHINFO_EXTENSION);
+        $temporaryFileName = '.quma.' . $jobToken . '.' . bin2hex(random_bytes(6)) . '.' . $extension;
 
         return [
             'folder' => $folder,
-            'file_name' => '.quma.' . $jobToken . '.' . $finalFileName,
-            'path' => $folder . '/.quma.' . $jobToken . '.' . $finalFileName,
+            'file_name' => $temporaryFileName,
+            'path' => $folder . '/' . $temporaryFileName,
         ];
     }
 

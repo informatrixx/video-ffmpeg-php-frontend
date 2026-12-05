@@ -403,7 +403,7 @@ final class Repository
 
     public function markJobCompleted(string $jobId, array $result = []): array
     {
-        return $this->updateJobStatus($jobId, 'completed', 'Job completed', [
+        $fields = [
             'error_text' => null,
             'result' => $result,
             'progress' => [
@@ -412,7 +412,12 @@ final class Repository
                 'speed' => null,
                 'eta_seconds' => 0,
             ],
-        ]);
+        ];
+        if (!empty($result['final_output_path'])) {
+            $fields['output_file'] = basename($result['final_output_path']);
+        }
+
+        return $this->updateJobStatus($jobId, 'completed', 'Job completed', $fields);
     }
 
     public function markJobFailed(string $jobId, string $message, array $result = []): array
@@ -771,9 +776,11 @@ final class Repository
     public function listTemplates(): array
     {
         $statement = $this->pdo->query(
-            'SELECT templates.*, template_versions.version AS published_version
+            'SELECT templates.*, template_versions.version AS published_version,
+                    template_versions.schema_json AS published_schema_json
              FROM templates
              LEFT JOIN template_versions ON template_versions.id = templates.published_version_id
+                 AND template_versions.template_id = templates.id
              ORDER BY templates.name'
         );
 
@@ -807,7 +814,13 @@ final class Repository
 
         $template['versions'] = $versions;
         $template['legacy'] = $this->isLegacyTemplate($template);
-        $template['selectable'] = !$template['legacy'] && !empty($template['published_version_id']);
+        $template['selectable'] = false;
+        foreach ($versions as $version) {
+            if ((int) $version['id'] === (int) $template['published_version_id']) {
+                $template['selectable'] = ($version['schema']['schema_version'] ?? null) === 2;
+                break;
+            }
+        }
         return $template;
     }
 
@@ -825,13 +838,12 @@ final class Repository
         if ($template === null) {
             throw new \RuntimeException('Template not found');
         }
-        if (!empty($template['legacy'])) {
-            throw new \RuntimeException('Legacy templates are read-only and cannot be used for new jobs');
-        }
-
         $publishedVersionId = $template['published_version_id'] ?? null;
         foreach ($template['versions'] as $version) {
             if ((int) $version['id'] === (int) $publishedVersionId) {
+                if (($version['schema']['schema_version'] ?? null) !== 2) {
+                    throw new \RuntimeException('Legacy templates are read-only and cannot be used for new jobs');
+                }
                 return [
                     'template' => $template,
                     'version' => $version,
@@ -839,14 +851,7 @@ final class Repository
             }
         }
 
-        if (!empty($template['versions'])) {
-            return [
-                'template' => $template,
-                'version' => $template['versions'][0],
-            ];
-        }
-
-        throw new \RuntimeException('Template has no versions');
+        throw new \RuntimeException('Template has no published version');
     }
 
     public function createTemplate(array $payload): array
@@ -1212,15 +1217,19 @@ final class Repository
 
     private function hydrateTemplateSummary(array $template): array
     {
-        $statement = $this->pdo->prepare(
-            'SELECT schema_json FROM template_versions WHERE template_id = :template_id ORDER BY version DESC LIMIT 1'
-        );
-        $statement->execute(['template_id' => $template['id']]);
-        $row = $statement->fetch();
-        $schema = $row ? json_decode((string) $row['schema_json'], true) : [];
+        $publishedSchema = json_decode((string) $template['published_schema_json'], true);
+        unset($template['published_schema_json']);
+        $schema = $publishedSchema;
+        if (($publishedSchema['schema_version'] ?? null) !== 2) {
+            $statement = $this->pdo->prepare(
+                'SELECT schema_json FROM template_versions WHERE template_id = :template_id ORDER BY version DESC LIMIT 1'
+            );
+            $statement->execute(['template_id' => $template['id']]);
+            $schema = json_decode((string) $statement->fetchColumn(), true);
+        }
         $legacy = ($schema['schema_version'] ?? null) !== 2;
         $template['legacy'] = $legacy;
-        $template['selectable'] = !$legacy && !empty($template['published_version_id']);
+        $template['selectable'] = ($publishedSchema['schema_version'] ?? null) === 2;
         $template['profile_count'] = is_array($schema['profiles'] ?? null) ? count($schema['profiles']) : 0;
         $template['default_profile_id'] = $schema['default_profile_id'] ?? null;
         $template['profiles'] = array_values(array_map(

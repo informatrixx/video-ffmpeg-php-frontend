@@ -1,0 +1,230 @@
+<?php
+
+declare(strict_types=1);
+
+require_once __DIR__ . '/../shared/app/bootstrap.php';
+
+use App\ArchiveAnalyzer;
+use App\BatchService;
+use App\Config;
+use App\Database;
+use App\FfmpegCommandBuilder;
+use App\MediaAnalyzer;
+use App\PathService;
+use App\QueueWorker;
+use App\Repository;
+use App\TemplateEngine;
+use App\WorkspaceService;
+
+function check(bool $condition, string $message): void
+{
+    if (!$condition) {
+        throw new RuntimeException($message);
+    }
+}
+
+function expectFailure(callable $operation, string $message): void
+{
+    try {
+        $operation();
+    } catch (RuntimeException $error) {
+        check(str_contains($error->getMessage(), $message), $error->getMessage());
+        return;
+    }
+    throw new RuntimeException("Expected failure: {$message}");
+}
+
+function testOutputFinalization(PathService $paths, Config $config, string $root): void
+{
+    $source = "{$root}/source.mkv";
+    $output = "{$root}/output.mkv";
+    $temporary = "{$root}/.quma.test.mkv";
+    file_put_contents($source, 'source');
+    file_put_contents($temporary, 'encoded');
+    $builder = new FfmpegCommandBuilder($config, $paths);
+    $job = [
+        'source_path' => $source,
+        'output_folder' => $root,
+        'output_file' => basename($source),
+        'compiled_plan' => ['options' => ['overwrite' => true]],
+    ];
+    expectFailure(fn () => $builder->build($job), 'matches an input');
+
+    $job['output_file'] = basename($output);
+    $job['compiled_plan']['inputs'] = [
+        ['input_id' => 'primary', 'source_path' => $source],
+        ['input_id' => 'joined', 'source_path' => "{$root}/joined.srt"],
+    ];
+    file_put_contents("{$root}/joined.srt", 'subtitle');
+    symlink("{$root}/joined.srt", $output);
+    expectFailure(fn () => $builder->build($job), 'matches an input');
+    unlink($output);
+
+    $paths->resolveOutputPath($root, basename($output), 'overwrite');
+    link($source, $output);
+    expectFailure(fn () => $paths->finalizeVideoOutput($temporary, $output, 'overwrite', [$source]), 'matches an input');
+    check(file_get_contents($source) === 'source' && file_get_contents($temporary) === 'encoded', 'Source or temporary output was modified');
+    unlink($output);
+
+    mkdir($output);
+    file_put_contents("{$output}/keep", 'existing');
+    expectFailure(fn () => $paths->finalizeVideoOutput($temporary, $output, 'overwrite', [$source]), 'Failed to replace');
+    check(file_get_contents("{$output}/keep") === 'existing' && file_get_contents($temporary) === 'encoded', 'Failed rename lost data');
+    unlink("{$output}/keep");
+    rmdir($output);
+
+    $paths->resolveOutputPath($root, basename($output), 'error');
+    file_put_contents($output, 'late arrival');
+    expectFailure(fn () => $paths->finalizeVideoOutput($temporary, $output, 'error', [$source]), 'already exists');
+    check(file_get_contents($output) === 'late arrival', 'Error strategy clobbered an existing file');
+    $paths->finalizeVideoOutput($temporary, $output, 'overwrite', [$source]);
+    check(file_get_contents($output) === 'encoded' && !file_exists($temporary), 'Overwrite did not publish the temporary file');
+
+    $target = "{$root}/parallel.mkv";
+    $pids = [];
+    foreach (['first', 'second'] as $name) {
+        $pending = "{$root}/.quma.{$name}.mkv";
+        file_put_contents($pending, $name);
+        $pids[] = $pid = pcntl_fork();
+        check($pid !== -1, 'Unable to fork finalization process');
+        if ($pid === 0) {
+            try {
+                $paths->finalizeVideoOutput($pending, $target, 'move', [$source]);
+                exit(0);
+            } catch (Throwable $error) {
+                fwrite(STDERR, $error->getMessage() . PHP_EOL);
+                exit(1);
+            }
+        }
+    }
+    foreach ($pids as $pid) {
+        check(pcntl_waitpid($pid, $status) === $pid && pcntl_wifexited($status) && pcntl_wexitstatus($status) === 0, 'Parallel finalization failed');
+    }
+    $contents = [file_get_contents($target), file_get_contents("{$root}/parallel-001.mkv")];
+    sort($contents);
+    check($contents === ['first', 'second'], 'Parallel finalization lost an output');
+}
+
+function testTemplatesAndBatches(Config $config, PathService $paths, string $root): void
+{
+    $engine = new TemplateEngine($config);
+    $repository = new Repository((new Database($config))->connection(), $engine);
+    $schema = $engine->buildDefaultSchema();
+    $schema['profiles'][0]['id'] = $schema['default_profile_id'] = 'published-a';
+    $template = $repository->createTemplate(['name' => 'Review test', 'schema' => $schema, 'publish' => true]);
+    $templateId = (int) $template['id'];
+    $schema['profiles'][0]['id'] = $schema['default_profile_id'] = 'draft-b';
+    $repository->updateTemplate($templateId, ['schema' => $schema]);
+    $selectable = array_column($repository->listSelectableTemplates(), null, 'id')[$templateId];
+    check($selectable['default_profile_id'] === 'published-a', 'Draft changed the published default');
+    check(array_column($selectable['profiles'], 'id') === ['published-a'], 'Draft profiles leaked into job selection');
+    $selection = $repository->getPublishedTemplate($templateId);
+    check($selection['version']['schema']['default_profile_id'] === 'published-a', 'Wrong template selected for jobs');
+
+    mkdir("{$root}/inputs/A", 0775, true);
+    mkdir("{$root}/inputs/B");
+    mkdir("{$root}/target");
+    $first = "{$root}/inputs/A/clip.mkv";
+    $second = "{$root}/inputs/B/clip.mkv";
+    exec(
+        escapeshellarg($config->ffmpegPath()) . ' -v error -f lavfi -i color=s=32x32:r=10 -t 0.2 -c:v mpeg4 '
+        . escapeshellarg($first),
+        $unused,
+        $exitCode
+    );
+    check($exitCode === 0 && copy($first, $second), 'Unable to create batch fixture');
+
+    $builder = new FfmpegCommandBuilder($config, $paths);
+    $command = $builder->build([
+        'source_path' => $first,
+        'output_folder' => "{$root}/target",
+        'output_file' => 'remux.mkv',
+        'compiled_plan' => ['video_outputs' => [['input_id' => 'primary', 'source_stream_index' => 0, 'codec' => 'copy']]],
+    ]);
+    exec(implode(' ', array_map('escapeshellarg', $command['command'])) . ' 2>&1', $ffmpegOutput, $exitCode);
+    check($exitCode === 0, 'FFmpeg failed to write the temporary remux: ' . implode(PHP_EOL, $ffmpegOutput));
+    $remux = $paths->finalizeVideoOutput(
+        $command['temporary_output_path'],
+        $command['final_output_path'],
+        'error',
+        $command['input_paths']
+    );
+    check(is_file($remux), 'Completed remux was not published');
+
+    $analyzer = new MediaAnalyzer($config, $paths);
+    $workspace = new WorkspaceService($config, $paths, $analyzer, new ArchiveAnalyzer($config, $paths), $engine, $repository);
+    $batch = new BatchService($paths, $analyzer, $engine, $repository, $workspace);
+    $args = ["{$root}/inputs", true, "{$root}/target", $selection, 'published-a'];
+    file_put_contents("{$root}/target/clip.mkv", 'existing');
+    $preview = $batch->preview(...[...$args, true]);
+    check(count($preview['items']) === 2, 'Recursive scan should find two clips');
+    foreach ($preview['items'] as $item) {
+        $codes = array_column($item['validation_messages'], 'code');
+        check(in_array('batch_output_path_duplicate', $codes, true), 'Duplicate target was not reported on both rows');
+        check(in_array('output_exists_overwrite', $codes, true), 'Global overwrite was not applied to the first preview');
+        check($item['compiled_plan']['options']['overwrite'] === true, 'Plan ignored global overwrite');
+    }
+    expectFailure(fn () => $batch->create(...['Duplicate targets', ...$args, true]), 'Batch-Eintrag enthaelt noch Fehler');
+    check($repository->listBatches() === [], 'Rejected batch was persisted');
+
+    foreach ([[true, false], [false, true]] as [$global, $override]) {
+        $items = [
+            ['source_path' => $first, 'overrides' => ['overwrite' => $override]],
+            ['source_path' => $second, 'enabled' => false],
+        ];
+        $item = $batch->preview(...[...$args, $global, $items])['items'][0];
+        check($item['compiled_plan']['options']['overwrite'] === $override, 'Explicit overwrite override ignored');
+        check(!in_array('batch_output_path_duplicate', array_column($item['validation_messages'], 'code'), true), 'Disabled row caused a conflict');
+        $batch->create(...['Valid batch', ...$args, $global, $items]);
+    }
+    $items = [['source_path' => $first]];
+    $batch->create(...['Inherited overwrite', ...$args, true, $items]);
+    $jobs = $repository->listJobs();
+    $queued = array_map(static fn (array $job): bool => $job['compiled_plan']['options']['overwrite_output'], $jobs);
+    sort($queued);
+    check($queued === [false, true, true], 'Queued plans lost their overwrite settings');
+
+    $completed = $repository->markJobCompleted($jobs[0]['id'], ['final_output_path' => "{$root}/target/clip-001.mkv"]);
+    check($completed['output_file'] === 'clip-001.mkv', 'Queue still shows the requested filename after a late conflict');
+}
+
+function testProgress(): void
+{
+    $worker = (new ReflectionClass(QueueWorker::class))->newInstanceWithoutConstructor();
+    $extract = new ReflectionMethod(QueueWorker::class, 'extractProcessedSeconds');
+    $resolve = new ReflectionMethod(QueueWorker::class, 'resolveProcessedSeconds');
+    $first = $extract->invoke($worker, ['out_time' => '00:00:01.000000']);
+    $second = $extract->invoke($worker, ['out_time' => 'N/A', 'out_time_us' => '21000000']);
+    check($resolve->invoke($worker, $first, 100.0, false, 40.0) === 1.0, 'First packet was not accepted');
+    check($resolve->invoke($worker, $second, 101.0, false, 40.0) === 21.0, '20x progress jump was rejected');
+    (new ReflectionProperty(QueueWorker::class, 'lastProgressSpeed'))->setValue($worker, 20.0);
+    check($resolve->invoke($worker, null, 102.0, false, 40.0) === 40.0, 'Missing packet was not estimated');
+    check($resolve->invoke($worker, 23.0, 103.0, false, 40.0) === 23.0, 'Estimate masked a later valid packet');
+    check($extract->invoke($worker, ['out_time_ms' => '50000']) === 0.05, 'Legacy FFmpeg field was read in the wrong unit');
+    check($resolve->invoke($worker, 50.0, 104.0, false, 40.0) === 40.0, 'Progress exceeded media duration');
+}
+
+$root = sys_get_temp_dir() . '/quma-review-' . bin2hex(random_bytes(8));
+check(mkdir($root, 0700), 'Unable to create fixture directory');
+try {
+    $config = new Config();
+    $settings = $config->all();
+    $settings['InputRoots'] = $settings['OutputRoots'] = ['Review fixtures' => $root];
+    $settings['Runtime']['DatabaseDsn'] = 'sqlite::memory:';
+    (new ReflectionProperty(Config::class, 'config'))->setValue($config, $settings);
+    $paths = new PathService($config);
+    testOutputFinalization($paths, $config, $root);
+    testTemplatesAndBatches($config, $paths, $root);
+    testProgress();
+    echo "PullRequestReviewTest passed\n";
+} finally {
+    $entries = new RecursiveIteratorIterator(
+        new RecursiveDirectoryIterator($root, FilesystemIterator::SKIP_DOTS),
+        RecursiveIteratorIterator::CHILD_FIRST
+    );
+    foreach ($entries as $entry) {
+        $path = $entry->getPathname();
+        $entry->isDir() && !$entry->isLink() ? rmdir($path) : unlink($path);
+    }
+    rmdir($root);
+}

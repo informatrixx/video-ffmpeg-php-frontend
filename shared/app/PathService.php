@@ -196,7 +196,7 @@ final class PathService
             $strategy = $this->config->outputFileExistsStrategy();
         }
 
-        if (!file_exists($candidate) || $strategy === 'overwrite') {
+        if ($strategy === 'overwrite') {
             return [
                 'folder' => $folder,
                 'file_name' => $fileName,
@@ -204,18 +204,10 @@ final class PathService
             ];
         }
 
-        if ($strategy === 'error') {
-            throw new \RuntimeException("Output file already exists: {$candidate}");
-        }
-
-        $baseName = pathinfo($fileName, PATHINFO_FILENAME);
-        $extension = pathinfo($fileName, PATHINFO_EXTENSION);
-
-        for ($counter = 1; $counter <= 1000; $counter++) {
-            $suffix = sprintf('-%03d', $counter);
-            $nextFileName = $baseName . $suffix . ($extension !== '' ? '.' . $extension : '');
+        foreach ($this->outputNames($fileName, $strategy) as $nextFileName) {
             $nextPath = $folder . '/' . $nextFileName;
-            if (!file_exists($nextPath)) {
+            clearstatcache(true, $nextPath);
+            if (!file_exists($nextPath) && !is_link($nextPath)) {
                 return [
                     'folder' => $folder,
                     'file_name' => $nextFileName,
@@ -224,7 +216,78 @@ final class PathService
             }
         }
 
+        if ($strategy === 'error') {
+            throw new \RuntimeException("Output file already exists: {$candidate}");
+        }
         throw new \RuntimeException("Unable to resolve unique output file name for {$candidate}");
+    }
+
+    public function assertOutputIsNotInput(string $outputPath, array $inputPaths): void
+    {
+        clearstatcache(true);
+        $canonicalOutput = realpath($outputPath);
+        $outputStat = $canonicalOutput !== false ? @stat($canonicalOutput) : false;
+
+        foreach ($inputPaths as $inputPath) {
+            $canonicalInput = realpath($inputPath);
+            $inputStat = $canonicalInput !== false ? @stat($canonicalInput) : false;
+            if ($outputPath === $inputPath
+                || ($canonicalOutput !== false && $canonicalOutput === $canonicalInput)
+                || ($outputStat !== false && $inputStat !== false
+                    && $outputStat['dev'] === $inputStat['dev'] && $outputStat['ino'] === $inputStat['ino'])
+            ) {
+                throw new \RuntimeException("Output file matches an input file: {$outputPath}");
+            }
+        }
+    }
+
+    public function finalizeVideoOutput(string $temporaryPath, string $finalPath, string $strategy, array $inputPaths): string
+    {
+        clearstatcache(true);
+        if (dirname($temporaryPath) !== dirname($finalPath) || $temporaryPath === $finalPath
+            || is_link($temporaryPath) || !is_file($temporaryPath)
+        ) {
+            throw new \RuntimeException("Invalid temporary output file: {$temporaryPath}");
+        }
+
+        if ($strategy === 'overwrite') {
+            $this->assertOutputIsNotInput($finalPath, $inputPaths);
+            if (!@rename($temporaryPath, $finalPath)) {
+                throw new \RuntimeException("Failed to replace output file: {$finalPath}");
+            }
+            return $finalPath;
+        }
+
+        foreach ($this->outputNames(basename($finalPath), $strategy) as $fileName) {
+            $candidate = dirname($finalPath) . '/' . $fileName;
+            $this->assertOutputIsNotInput($candidate, $inputPaths);
+            // link() publishes the completed file only if the destination is free.
+            if (@link($temporaryPath, $candidate)) {
+                @unlink($temporaryPath);
+                return $candidate;
+            }
+            clearstatcache(true, $candidate);
+            if (!file_exists($candidate) && !is_link($candidate)) {
+                throw new \RuntimeException("Failed to publish output file: {$candidate}");
+            }
+        }
+
+        if ($strategy === 'error') {
+            throw new \RuntimeException("Final output file already exists: {$finalPath}");
+        }
+        throw new \RuntimeException("Unable to resolve unique output file name for {$finalPath}");
+    }
+
+    private function outputNames(string $fileName, string $strategy): \Generator
+    {
+        yield $fileName;
+        if ($strategy === 'move') {
+            $baseName = pathinfo($fileName, PATHINFO_FILENAME);
+            $extension = pathinfo($fileName, PATHINFO_EXTENSION);
+            for ($counter = 1; $counter <= 1000; $counter++) {
+                yield $baseName . sprintf('-%03d', $counter) . ($extension !== '' ? '.' . $extension : '');
+            }
+        }
     }
 
     public function isWithinRoots(string $path, array $roots): bool

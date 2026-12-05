@@ -52,6 +52,27 @@ final class BatchService
             );
         }
 
+        $targetIndexes = [];
+        foreach ($previewItems as $index => $item) {
+            if ($item['enabled'] && $item['compiled_plan'] !== null) {
+                $targetIndexes[$item['resolved_names']['output_path']][] = $index;
+            }
+        }
+        foreach ($targetIndexes as $targetPath => $indexes) {
+            if (count($indexes) < 2) {
+                continue;
+            }
+            $message = $this->validationMessage(
+                'error',
+                'batch_output_path_duplicate',
+                'Mehrere aktive Batch-Eintraege verwenden dieselbe Zieldatei: ' . basename($targetPath)
+            );
+            foreach ($indexes as $index) {
+                $previewItems[$index]['validation_messages'][] = $message;
+                $previewItems[$index]['compiled_plan']['validation_messages'][] = $message;
+            }
+        }
+
         return [
             'source_folder' => $sourceFolder,
             'recursive' => $recursive,
@@ -71,28 +92,23 @@ final class BatchService
         array $items = []
     ): array {
         $preview = $this->preview($sourceFolder, $recursive, $outputFolder, $selection, $variant, $overwrite, $items);
+        $enabledItems = array_filter($preview['items'], static fn (array $item): bool => $item['enabled']);
+        if ($enabledItems === []) {
+            throw new \RuntimeException('No valid batch candidates found');
+        }
+        foreach ($enabledItems as $item) {
+            if ($this->hasValidationLevel($item['validation_messages'], 'error')) {
+                throw new \RuntimeException('Mindestens ein aktiver Batch-Eintrag enthaelt noch Fehler.');
+            }
+        }
+
         $jobPayloads = [];
         $batchOutputFolder = $this->paths->ensureWritableOutputFolder((string) $preview['output_folder']);
         $this->workspace->rememberOutputFolder($batchOutputFolder);
 
-        foreach ($preview['items'] as $item) {
-            if (!$item['enabled']) {
-                continue;
-            }
-
-            if ($this->hasValidationLevel($item['validation_messages'], 'error')) {
-                throw new \RuntimeException('Mindestens ein aktiver Batch-Eintrag enthaelt noch Fehler.');
-            }
-
+        foreach ($enabledItems as $item) {
             $plan = $item['compiled_plan'];
             $plan['job']['output_folder'] = $batchOutputFolder;
-            $plan['options'] = is_array($plan['options'] ?? null) ? $plan['options'] : [];
-            $itemOptions = is_array($item['overrides'] ?? null) ? $item['overrides'] : [];
-            $itemOverwrite = array_key_exists('overwrite', $itemOptions)
-                ? (bool) $itemOptions['overwrite']
-                : (bool) $overwrite;
-            $plan['options']['overwrite'] = $itemOverwrite;
-            $plan['options']['overwrite_output'] = $itemOverwrite;
 
             $jobPayloads[] = [
                 'type' => $item['analysis_full']['type'] ?? 'video',
@@ -106,10 +122,6 @@ final class BatchService
                 'analysis' => $this->jobAnalysisPayload($item['analysis_full']),
                 'compiled_plan' => $plan,
             ];
-        }
-
-        if ($jobPayloads === []) {
-            throw new \RuntimeException('No valid batch candidates found');
         }
 
         return $this->repository->createBatch(
@@ -162,8 +174,10 @@ final class BatchService
         $normalizedOverrides = [
             'title' => $this->toBool($overrides['title'] ?? false),
             'output_file' => $this->toBool($overrides['output_file'] ?? false),
-            'overwrite' => $this->toBool($overrides['overwrite'] ?? false),
         ];
+        if (array_key_exists('overwrite', $overrides)) {
+            $normalizedOverrides['overwrite'] = $this->toBool($overrides['overwrite']);
+        }
 
         return [
             'enabled' => !array_key_exists('enabled', $item) || $this->toBool($item['enabled']),
