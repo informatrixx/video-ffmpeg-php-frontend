@@ -21,7 +21,10 @@ Output storage:
   The worker checks this before starting FFmpeg. Local Linux filesystems such
   as ext4 typically support hard links. exFAT does not, and support on network
   mounts depends on the server and mount configuration.
-- `overwrite` uses atomic rename within the output directory.
+- `overwrite` uses atomic rename within the output directory. Where hard links
+  are available, it keeps a reference to the output until the job is marked
+  complete. Recovery reports an unverifiable publication as a conflict and
+  retains any remaining temporary output for inspection.
 - The worker tracks each temporary video and its lock in the job database.
   Recovery waits for an interrupted encoder to release the lock. A retry
   removes the previous temporary video before encoding again.

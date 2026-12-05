@@ -307,6 +307,14 @@ final class PathService
             ) {
                 return false;
             }
+            $stagingPath = $path . '.publish';
+            $stagingIdentity = $this->outputFileIdentity($stagingPath);
+            if (is_link($stagingPath) || (file_exists($stagingPath)
+                && ($stagingIdentity === null || $stagingIdentity !== $this->outputFileIdentity($path)
+                    || !@unlink($stagingPath)))
+            ) {
+                return false;
+            }
             if (is_link($path) || (file_exists($path) && (!is_file($path) || !@unlink($path)))) {
                 return false;
             }
@@ -334,10 +342,15 @@ final class PathService
 
         if ($strategy === 'overwrite') {
             $this->assertOutputIsNotInput($finalPath, $inputPaths);
+            $renameSource = $temporaryPath;
+            // Rename a second name when possible so the original inode remains pinned.
+            if ($recordPublication !== null && function_exists('link') && @link($temporaryPath, $temporaryPath . '.publish')) {
+                $renameSource .= '.publish';
+            }
             if ($recordPublication !== null) {
                 $recordPublication($finalPath, $identity);
             }
-            if (!@rename($temporaryPath, $finalPath)) {
+            if (!@rename($renameSource, $finalPath)) {
                 throw new \RuntimeException("Failed to replace output file: {$finalPath}");
             }
             return $finalPath;
@@ -397,27 +410,17 @@ final class PathService
             return null;
         }
 
-        // Earlier journal entries also recorded size and mtime, which can change in place.
+        // Older entries also recorded size and mtime, which can change in place.
         $identity = [
             'dev' => $publication['identity']['dev'],
             'ino' => $publication['identity']['ino'],
         ];
         $targetIdentity = $this->outputFileIdentity($target);
         $temporaryIdentity = $this->outputFileIdentity($temporaryPath);
-        if ($publication['strategy'] === 'overwrite') {
-            if ($temporaryIdentity === $identity) {
-                // The encoded file is still at the source of the atomic rename.
-                return null;
-            }
-            if ($targetIdentity !== $identity || $temporaryIdentity !== null
-                || is_link($temporaryPath) || file_exists($temporaryPath)
-            ) {
-                unset($result['pending_publication']);
-                $result['publication_conflict'] = $target;
-                return $result;
-            }
-        } elseif ($targetIdentity !== $identity || $temporaryIdentity !== $identity) {
-            return null;
+        if ($targetIdentity !== $identity || $temporaryIdentity !== $identity) {
+            unset($result['pending_publication']);
+            $result['publication_conflict'] = $target;
+            return $result;
         }
 
         unset($result['pending_publication']);

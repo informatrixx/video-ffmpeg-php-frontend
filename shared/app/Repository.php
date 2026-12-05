@@ -343,7 +343,7 @@ final class Repository
                 if (isset($publishedResult['publication_conflict'])) {
                     $this->markJobFailed(
                         $job['id'],
-                        'Cannot verify interrupted overwrite; automatic retry skipped: ' . $publishedResult['publication_conflict'],
+                        'Cannot verify interrupted output publication; automatic retry skipped: ' . $publishedResult['publication_conflict'],
                         $publishedResult
                     );
                     continue;

@@ -293,7 +293,8 @@ function testCrashAfterPublication(Config $config, string $root): void
         return $runtime;
     };
 
-    foreach (['move', 'error', 'overwrite', 'overwrite-replaced', 'foreign'] as $case) {
+    foreach (['move', 'error', 'overwrite', 'move-replaced', 'error-replaced', 'overwrite-replaced', 'overwrite-reused-inode', 'foreign'] as $case) {
+        $strategy = explode('-', $case, 2)[0];
         $repository = $runtimeWithConfig()->repository();
         $folder = "{$root}/publication-{$case}";
         mkdir($folder);
@@ -310,7 +311,7 @@ function testCrashAfterPublication(Config $config, string $root): void
         $temporary = "{$folder}/.quma.{$id}.123456789abc.mkv";
         file_put_contents($temporary, 'completed encode');
         touch($temporary . '.lock');
-        if ($case !== 'error') {
+        if ($strategy !== 'error') {
             file_put_contents($target, 'existing file');
         }
 
@@ -335,7 +336,7 @@ function testCrashAfterPublication(Config $config, string $root): void
                     (new ReflectionProperty(QueueWorker::class, 'activeCommand'))->setValue($worker, [
                         'temporary_output_path' => $temporary,
                         'final_output_path' => $target,
-                        'output_file_exists_strategy' => $case === 'overwrite-replaced' ? 'overwrite' : $case,
+                        'output_file_exists_strategy' => $strategy,
                         'input_paths' => [$source],
                     ]);
                     (new ReflectionMethod(QueueWorker::class, 'finalizeCompletedVideoOutput'))->invoke($worker, [
@@ -362,25 +363,36 @@ function testCrashAfterPublication(Config $config, string $root): void
                 null,
                 $restarted->paths()->recoveredPublication(...)
             );
-            check($repository->getJob($id)['status'] === 'queued', 'Recovery mistook a foreign file for the output');
+            check($repository->getJob($id)['status'] === 'failed', 'Unconfirmed publication should be held for inspection');
             check(file_get_contents($target) === 'existing file', 'Recovery touched a foreign file');
-            $repository->markJobCancelled($id);
+            check(file_get_contents($temporary) === 'completed encode', 'Recovery removed the unconfirmed encode');
             continue;
         }
 
-        $actualTarget = $case === 'move' ? "{$folder}/encoded-001.mkv" : $target;
-        if ($case === 'overwrite-replaced') {
+        $actualTarget = $strategy === 'move' ? "{$folder}/encoded-001.mkv" : $target;
+        if (str_ends_with($case, '-replaced') || $case === 'overwrite-reused-inode') {
             $replacement = "{$folder}/replacement.mkv";
             file_put_contents($replacement, 'externally replaced output');
             rename($replacement, $actualTarget);
+            if ($case === 'overwrite-reused-inode') {
+                // Emulate an overwrite without a retained link and stat returning the journaled inode.
+                unlink($temporary);
+                $journal = $repository->getJob($id)['result'];
+                $journal['pending_publication']['identity'] = $restarted->paths()->outputFileIdentity($actualTarget);
+                $repository->recordOutputPublication($id, $temporary, $journal);
+            }
             (new QueueWorker($restarted))->run(true);
             $failed = $repository->getJob($id);
-            check($failed['status'] === 'failed', 'Ambiguous overwrite was not reported as a conflict');
+            check($failed['status'] === 'failed', "Ambiguous {$case} was not reported as a conflict");
             check(($failed['result']['publication_conflict'] ?? null) === $actualTarget, 'Conflict lost its target path');
             check(file_get_contents($actualTarget) === 'externally replaced output', 'Recovery overwrote a replacement file');
-            check(count(glob("{$folder}/encoded*.mkv")) === 1, 'Conflict recovery duplicated the output');
+            check(count(glob("{$folder}/encoded*.mkv")) === ($strategy === 'move' ? 2 : 1), 'Conflict recovery duplicated the output');
             (new QueueWorker($runtimeWithConfig()))->run(true);
-            check($repository->getJob($id)['status'] === 'failed', 'A later recovery requeued the conflict');
+            $held = $repository->getJob($id);
+            check($held['status'] === 'failed', 'A later recovery requeued the conflict');
+            if ($case !== 'overwrite-reused-inode') {
+                check($held['temporary_output_path'] === $temporary && file_get_contents($temporary) === 'completed encode', 'Recovery discarded the finished encode');
+            }
             continue;
         }
 
@@ -532,6 +544,22 @@ try {
         }
         $job['compiled_plan']['options']['overwrite'] = true;
         check($builder->build($job)['output_file_exists_strategy'] === 'overwrite', 'Overwrite should not require hard links');
+        $temporary = "{$root}/.quma.fallback.mkv";
+        $target = "{$root}/target.mkv";
+        file_put_contents($temporary, 'encoded');
+        file_put_contents($target, 'existing');
+        $result = [];
+        $paths->finalizeVideoOutput($temporary, $target, 'overwrite', [$source], function ($target, $identity) use (&$result, $temporary): void {
+            $result['pending_publication'] = [
+                'temporary_path' => $temporary,
+                'target' => $target,
+                'identity' => $identity,
+                'strategy' => 'overwrite',
+            ];
+        });
+        check(file_get_contents($target) === 'encoded', 'Atomic overwrite without hard links failed');
+        $recovered = $paths->recoveredPublication(['temporary_output_path' => $temporary, 'result' => $result]);
+        check(($recovered['publication_conflict'] ?? null) === $target, 'Recovery trusted a bare inode after overwrite');
         echo "Hardlink capability failure test passed\n";
         return;
     }
